@@ -1,0 +1,37 @@
+FROM rust:1.100.1-slim-bookworm AS rust_workers
+WORKDIR /src
+COPY rust ./rust
+COPY deploy/rust/build-workers.sh /usr/local/bin/build-workers
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/rust/target \
+    bash /usr/local/bin/build-workers /src/rust /out
+
+FROM python:3.14-slim-bookworm
+
+COPY --from=ghcr.io/astral-sh/uv:0.12.12 /uv /uvx /bin/
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONHASHSEED=random \
+    PORT=8000 \
+    UV_LINK_MODE=copy
+
+RUN groupadd --gid 10001 appgroup \
+ && useradd --uid 10001 --gid appgroup --no-create-home --shell /usr/sbin/nologin appuser \
+ && install -d -m 0700 -o appuser -g appgroup /var/cache/dataviz
+
+COPY deploy/g2a/healthcheck.py /usr/local/bin/dataviz-healthcheck
+
+WORKDIR /app
+COPY pyproject.toml uv.lock .python-version ./
+COPY apps/__init__.py ./apps/__init__.py
+COPY apps/dataviz_service ./apps/dataviz_service
+COPY core ./core
+COPY --from=rust_workers /out/ ./rust/target/release/
+RUN uv sync --locked --no-dev --no-install-project
+ENV PATH="/app/.venv/bin:${PATH}"
+
+USER 10001:10001
+EXPOSE 8000
+
+CMD ["python", "-m", "apps.dataviz_service", "serve"]

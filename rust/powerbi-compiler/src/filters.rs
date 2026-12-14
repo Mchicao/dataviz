@@ -1,0 +1,664 @@
+use crate::py::{
+    Fail, Res, Tables, Work, as_float, ci_get, ci_has_key, float_value, int_of_str, int_value,
+    strip,
+};
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+
+pub enum Lit {
+    Missing,
+    Val(Value),
+}
+
+pub struct Semantics {
+    pub operator: &'static str,
+    pub values: Vec<Value>,
+    pub clause_target: String,
+}
+
+const AGGREGATE_WRAPPERS: [&str; 7] = [
+    "avg",
+    "average",
+    "count",
+    "countnonull",
+    "distinctcount",
+    "max",
+    "min",
+];
+
+pub fn normalize_queryref(value: &str, tables: &Tables) -> Res<String> {
+    let mut text = strip(value).to_owned();
+    if text.is_empty() {
+        return Ok(text);
+    }
+    if let Some((wrapper, body)) = text.split_once('(')
+        && text.ends_with(')')
+    {
+        let folded = tables.casefold(strip(wrapper))?;
+        if folded == "sum" || AGGREGATE_WRAPPERS.contains(&folded.as_str()) {
+            text = strip(&body[..body.len() - 1]).to_owned();
+        }
+    }
+    if text.contains('[') && text.ends_with(']') {
+        let start = text.rfind('[').map_or(0, |index| index + 1);
+        return Ok(strip(&text[start..text.len() - 1])
+            .trim_matches('\'')
+            .to_owned());
+    }
+    if let Some((_, tail)) = text.rsplit_once('.') {
+        return Ok(strip(tail).trim_matches('\'').to_owned());
+    }
+    Ok(text.trim_matches('\'').to_owned())
+}
+
+fn filter_query_payload<'a>(
+    raw: &'a Map<String, Value>,
+    tables: &Tables,
+) -> Res<&'a Map<String, Value>> {
+    Ok(ci_get(raw, "filter", tables)?.as_object().unwrap_or(raw))
+}
+
+fn filter_column(value: &Value, aliases: &HashMap<&str, &str>) -> Option<String> {
+    let column = &value["Column"];
+    let source = &column["Expression"]["SourceRef"];
+    if value.as_object()?.len() != 1
+        || column.as_object()?.len() != 2
+        || column["Expression"].as_object()?.len() != 1
+        || source.as_object()?.len() != 1
+    {
+        return None;
+    }
+    let entity = match source["Source"].as_str() {
+        Some(alias) => *aliases.get(alias)?,
+        None => source["Entity"].as_str()?,
+    };
+    let property = column["Property"].as_str()?;
+    (!strip(entity).is_empty() && !property.is_empty() && strip(property) == property)
+        .then(|| format!("{entity}.{property}"))
+}
+
+type Bindings<'a> = (HashMap<&'a str, &'a str>, Option<String>);
+
+fn filter_bindings<'a>(
+    raw: &Map<String, Value>,
+    payload: &'a Map<String, Value>,
+) -> Option<Bindings<'a>> {
+    let mut aliases = HashMap::new();
+    if let Some(sources) = payload
+        .get("From")
+        .or_else(|| payload.get("from"))
+        .and_then(Value::as_array)
+    {
+        for source in sources {
+            let name = source["Name"].as_str()?;
+            let entity = source["Entity"].as_str()?;
+            if strip(name).is_empty()
+                || strip(entity).is_empty()
+                || source.get("Type").is_some_and(|v| !v.is_null() && v != 0)
+                || aliases.insert(name, entity).is_some()
+            {
+                return None;
+            }
+        }
+    }
+    let mut card = None;
+    for value in ["field", "expression"]
+        .iter()
+        .filter_map(|key| raw.get(*key))
+    {
+        let target = filter_column(value, &aliases)?;
+        if card.is_some_and(|other| other != target) {
+            return None;
+        }
+        card = Some(target);
+    }
+    if let Some(target) = payload.get("target") {
+        let table = target["table"].as_str()?;
+        let column = target["column"].as_str()?;
+        let name = format!("{table}.{column}");
+        if target.as_object()?.len() != 2
+            || strip(table).is_empty()
+            || strip(column).is_empty()
+            || card.is_some_and(|other| other != name)
+        {
+            return None;
+        }
+        card = Some(name);
+    }
+    Some((aliases, card))
+}
+
+pub fn unapplied_filter_card(raw: &Map<String, Value>, tables: &Tables) -> Res<bool> {
+    Ok(raw.get("type").is_some_and(Value::is_string)
+        && raw
+            .get("field")
+            .or_else(|| raw.get("expression"))
+            .is_some_and(Value::is_object)
+        && raw.get("filter").is_none_or(Value::is_null)
+        && !raw.contains_key("operator")
+        && !raw.contains_key("conditions")
+        && ci_get(raw, "Where", tables)?.is_null())
+}
+
+pub fn decode_literal(value: &Value, tables: &Tables) -> Res<Value> {
+    let Value::String(raw) = value else {
+        check_finite(value)?;
+        return Ok(value.clone());
+    };
+    let token = strip(raw);
+    let lowered = tables.casefold(token)?;
+    match lowered.as_str() {
+        "null" => return Ok(Value::Null),
+        "true" => return Ok(Value::Bool(true)),
+        "false" => return Ok(Value::Bool(false)),
+        _ => {}
+    }
+    if let Some(inner) = token.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        return Ok(Value::String(inner.replace("''", "'")));
+    }
+    if let Some(head) = token.strip_suffix(['L', 'l'])
+        && !head.is_empty()
+    {
+        return Ok(match int_of_str(head)? {
+            Some(text) => int_value(&text),
+            None => Value::String(token.to_owned()),
+        });
+    }
+    if let Some(head) = token.strip_suffix(['D', 'd', 'M', 'm'])
+        && !head.is_empty()
+    {
+        return Ok(match crate::py::float_of_str(head)? {
+            Some(parsed) => float_value(parsed),
+            None => Value::String(token.to_owned()),
+        });
+    }
+    Ok(Value::String(token.to_owned()))
+}
+
+fn check_finite(value: &Value) -> Res<()> {
+    if let Value::Number(_) = value
+        && as_float(value)?.is_none()
+    {
+        return Err(Fail::Reject("non_finite_number"));
+    }
+    Ok(())
+}
+
+pub fn literal_of(entry: &Value, tables: &Tables) -> Res<Lit> {
+    let mut entry = entry;
+    loop {
+        match entry {
+            Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Null => {
+                return Ok(Lit::Val(decode_literal(entry, tables)?));
+            }
+            Value::Array(items) => {
+                if items.len() != 1 {
+                    return Ok(Lit::Missing);
+                }
+                entry = &items[0];
+            }
+            Value::Object(map) => {
+                if map.len() != 1 {
+                    return Ok(Lit::Missing);
+                }
+                if let Some(literal) = ci_get(map, "Literal", tables)?.as_object()
+                    && literal.len() == 1
+                {
+                    let value = ci_get(literal, "Value", tables)?;
+                    if !value.is_null() || ci_has_key(literal, "value", tables)? {
+                        return Ok(Lit::Val(decode_literal(value, tables)?));
+                    }
+                }
+                if let Some(expr) = ci_get(map, "expr", tables)?.as_object()
+                    && let Some(literal) = ci_get(expr, "literal", tables)?.as_object()
+                {
+                    let value = ci_get(literal, "value", tables)?;
+                    if !value.is_null() {
+                        return Ok(Lit::Val(decode_literal(value, tables)?));
+                    }
+                }
+                return Ok(Lit::Missing);
+            }
+        }
+    }
+}
+
+fn native_filter_clauses<'a>(
+    raw: &'a Map<String, Value>,
+    tables: &Tables,
+    work: &mut Work,
+) -> Res<Option<Vec<&'a Map<String, Value>>>> {
+    let payload = filter_query_payload(raw, tables)?;
+    let Some(clauses) = ci_get(payload, "Where", tables)?.as_array() else {
+        return Ok(None);
+    };
+    if clauses.is_empty() {
+        return Ok(None);
+    }
+    let mut atoms = Vec::new();
+    for clause in clauses {
+        work.tick()?;
+        let Some(clause) = clause.as_object() else {
+            return Ok(None);
+        };
+        let Some(condition) = ci_get(clause, "Condition", tables)?.as_object() else {
+            return Ok(None);
+        };
+        let mut pending = vec![condition];
+        while let Some(current) = pending.pop() {
+            work.tick()?;
+            if current.len() != 1 || pending.len() > 32 || atoms.len() >= 256 {
+                return Ok(None);
+            }
+            if let Some(and_body) = ci_get(current, "And", tables)?.as_object() {
+                if and_body.len() != 2 {
+                    return Ok(None);
+                }
+                let Some(left) = ci_get(and_body, "Left", tables)?.as_object() else {
+                    return Ok(None);
+                };
+                let Some(right) = ci_get(and_body, "Right", tables)?.as_object() else {
+                    return Ok(None);
+                };
+                pending.push(right);
+                pending.push(left);
+            } else {
+                atoms.push(current);
+            }
+        }
+    }
+    Ok((!atoms.is_empty()).then_some(atoms))
+}
+
+const UNITS: [&str; 4] = ["day", "week", "month", "year"];
+const EMBEDDED: [&str; 7] = [
+    "day",
+    "week",
+    "calendar_week",
+    "month",
+    "calendar_month",
+    "year",
+    "calendar_year",
+];
+
+fn date_span(value: &Value) -> Option<(usize, Vec<(i64, usize)>)> {
+    let span = &value["DateSpan"];
+    let unit = span["TimeUnit"].as_u64().filter(|n| *n < 4)? as usize;
+    if value.as_object()?.len() != 1 || span.as_object()?.len() != 2 {
+        return None;
+    }
+    let mut expr = &span["Expression"];
+    let mut shifts = Vec::new();
+    while let Some(add) = expr.get("DateAdd") {
+        if shifts.len() >= 3 || expr.as_object()?.len() != 1 || add.as_object()?.len() != 3 {
+            return None;
+        }
+        let step = add["TimeUnit"].as_u64().filter(|n| *n < 4)? as usize;
+        shifts.push((add["Amount"].as_i64()?, step));
+        expr = &add["Expression"];
+    }
+    (expr == &json!({"Now":{}})).then_some((unit, shifts))
+}
+
+fn relative(direction: &str, count: i64, unit: &str, today: bool) -> Option<Vec<Value>> {
+    if !(1..=1000).contains(&count)
+        || (direction == "this"
+            && (count != 1 || !today || (unit != "day" && !unit.starts_with("calendar_"))))
+        || (direction != "this" && unit.starts_with("calendar_") && today)
+    {
+        return None;
+    }
+    Some(vec![
+        json!(direction),
+        json!(count),
+        json!(unit),
+        json!(today),
+    ])
+}
+
+fn relative_bounds(low: &Value, high: &Value) -> Option<Vec<Value>> {
+    let (span, left) = date_span(low)?;
+    let (end, right) = date_span(high)?;
+    if span != end {
+        return None;
+    }
+    let unit = ["day", "calendar_week", "calendar_month", "calendar_year"][span];
+    match (left.as_slice(), right.as_slice()) {
+        ([], []) => relative("this", 1, unit, true),
+        ([(n, u)], [(-1, v)]) if span != 0 && *u == span && *v == span => {
+            relative("last", n.checked_neg()?, unit, false)
+        }
+        ([(1, u)], [(n, v)]) if span != 0 && *u == span && *v == span => {
+            relative("next", *n, unit, false)
+        }
+        _ if span != 0 => None,
+        ([(n, u), (1, 0)], []) => relative("last", n.checked_neg()?, UNITS[*u], true),
+        ([(n, u)], [(-1, 0)]) => relative("last", n.checked_neg()?, UNITS[*u], false),
+        ([], [(-1, 0), (n, u)]) => relative("next", *n, UNITS[*u], true),
+        ([(1, 0)], [(-1, 0), (n, u), (1, 0)]) => relative("next", *n, UNITS[*u], false),
+        ([(n, 0)], []) if *n < 0 => relative("last", 1i64.checked_sub(*n)?, "day", true),
+        ([], [(n, 0)]) if *n > 0 => relative("next", n.checked_add(1)?, "day", true),
+        ([(1, 0)], [(n, 0)]) if *n > 0 => relative("next", *n, "day", false),
+        _ => None,
+    }
+}
+
+fn embedded_filter(payload: &Map<String, Value>, target: String) -> Option<Semantics> {
+    if ["Where", "where", "anchor", "anchorDate"]
+        .iter()
+        .any(|key| payload.contains_key(*key))
+    {
+        return None;
+    }
+    let kind = payload.get("filterType").or_else(|| payload.get("type"))?;
+    let schema = match payload.get("$schema") {
+        Some(value) => Some(value.as_str()?),
+        None => None,
+    };
+    if kind == 0 || kind == "Advanced" || kind == "advanced" {
+        if schema.is_some_and(|s| !s.ends_with("#advanced"))
+            || ["value", "includeToday", "timeUnitType", "timeUnitsCount"]
+                .iter()
+                .any(|key| payload.contains_key(*key))
+        {
+            return None;
+        }
+        match payload.get("conditions") {
+            Some(conditions)
+                if !payload.contains_key("operator")
+                    && conditions == &json!([{"operator":"IsNotBlank"}]) => {}
+            None if payload.get("operator")? == "IsNotBlank" && !payload.contains_key("value") => {}
+            _ => return None,
+        }
+        return Some(Semantics {
+            operator: "is_not_null",
+            values: vec![],
+            clause_target: target,
+        });
+    }
+    if (kind != 4 && kind != "RelativeDate")
+        || schema.is_some_and(|s| !s.ends_with("#relativeDate"))
+        || payload.contains_key("conditions")
+    {
+        return None;
+    }
+    let op = payload.get("operator")?;
+    let direction = if op == 0 || op == "InLast" {
+        "last"
+    } else if op == 1 || op == "InThis" {
+        "this"
+    } else if op == 2 || op == "InNext" {
+        "next"
+    } else {
+        return None;
+    };
+    let unit = EMBEDDED.get(usize::try_from(payload.get("timeUnitType")?.as_u64()?).ok()?)?;
+    let values = relative(
+        direction,
+        payload.get("timeUnitsCount")?.as_i64()?,
+        unit,
+        payload.get("includeToday")?.as_bool()?,
+    )?;
+    Some(Semantics {
+        operator: "relative_date",
+        values,
+        clause_target: target,
+    })
+}
+
+fn native_condition_semantics(
+    mut condition: &Map<String, Value>,
+    aliases: &HashMap<&str, &str>,
+    card: Option<&str>,
+    tables: &Tables,
+) -> Res<Option<Semantics>> {
+    let mut negated = false;
+    if let Some(not) = ci_get(condition, "Not", tables)?.as_object() {
+        let Some(expression) = ci_get(not, "Expression", tables)?.as_object() else {
+            return Ok(None);
+        };
+        if not.len() != 1 || expression.len() != 1 {
+            return Ok(None);
+        }
+        condition = expression;
+        negated = true;
+    }
+    let Some((kind, Value::Object(body))) = condition.iter().next() else {
+        return Ok(None);
+    };
+    let kind = kind.to_ascii_lowercase();
+    let key = match kind.as_str() {
+        "in" => "expressions",
+        "between" => "expression",
+        _ => "left",
+    };
+    let explicit = ci_has_key(body, key, tables)?;
+    let operand = ci_get(body, key, tables)?;
+    let target = if !explicit {
+        card.map(str::to_owned)
+    } else if kind == "in" {
+        let Some([column]) = operand.as_array().map(Vec::as_slice) else {
+            return Ok(None);
+        };
+        filter_column(column, aliases)
+    } else {
+        filter_column(operand, aliases)
+    };
+    let Some(target) = target else {
+        return Ok(None);
+    };
+    if card.is_some_and(|name| name != target) {
+        return Ok(None);
+    }
+    let result = |operator, values| {
+        Ok(Some(Semantics {
+            operator,
+            values,
+            clause_target: target,
+        }))
+    };
+    match (kind.as_str(), body.len() - usize::from(explicit)) {
+        ("in", 1) => {
+            let Some(rows) = ci_get(body, "Values", tables)?
+                .as_array()
+                .filter(|rows| !rows.is_empty())
+            else {
+                return Ok(None);
+            };
+            let mut values = Vec::with_capacity(rows.len());
+            for row in rows {
+                match literal_of(row, tables)? {
+                    Lit::Val(value) if !value.is_array() && !value.is_object() => {
+                        values.push(value)
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            if negated && values == [Value::Null] {
+                if !explicit {
+                    return Ok(None);
+                }
+                return result("is_not_null", vec![]);
+            }
+            result(if negated { "not_in" } else { "in" }, values)
+        }
+        ("between", 2) if !negated => {
+            let low = ci_get(body, "LowerBound", tables)?;
+            let high = ci_get(body, "UpperBound", tables)?;
+            if let Some(bounds) = relative_bounds(low, high) {
+                if !explicit {
+                    return Ok(None);
+                }
+                return result("relative_date", bounds);
+            }
+            match (literal_of(low, tables)?, literal_of(high, tables)?) {
+                (Lit::Val(l), Lit::Val(h))
+                    if [&l, &h]
+                        .iter()
+                        .all(|v| !v.is_null() && !v.is_array() && !v.is_object()) =>
+                {
+                    result("between", vec![l, h])
+                }
+                _ => Ok(None),
+            }
+        }
+        ("comparison", 2) | ("contains" | "startswith", 1) => {
+            let raw = ci_get(body, "Right", tables)?;
+            let Lit::Val(right) = literal_of(raw, tables)? else {
+                return Ok(None);
+            };
+            if right.is_array() || right.is_object() {
+                return Ok(None);
+            }
+            let operator = match kind.as_str() {
+                "comparison" => match ci_get(body, "ComparisonKind", tables)?.as_i64() {
+                    Some(0) if negated && right.is_null() && explicit => {
+                        if let Some(map) = raw.as_object()
+                            && map.len() == 1
+                            && ci_get(map, "Literal", tables)?.is_object()
+                        {
+                            return result("is_not_null", vec![]);
+                        }
+                        return Ok(None);
+                    }
+                    Some(0) if negated => "not_equals",
+                    Some(0) => "equals",
+                    Some(1) if !negated => "greater_than",
+                    Some(3) if !negated => "less_than",
+                    _ => return Ok(None),
+                },
+                "contains" if negated => "not_contains",
+                "contains" => "contains",
+                _ if negated => "not_starts_with",
+                _ => "starts_with",
+            };
+            if right.is_null() {
+                return Ok(None);
+            }
+            result(operator, vec![right])
+        }
+        _ => Ok(None),
+    }
+}
+
+pub fn native_filter_semantics(
+    raw: &Map<String, Value>,
+    tables: &Tables,
+    work: &mut Work,
+) -> Res<Option<Vec<Semantics>>> {
+    let payload = filter_query_payload(raw, tables)?;
+    let Some((aliases, card)) = filter_bindings(raw, payload) else {
+        return Ok(None);
+    };
+    if raw.get("type").is_some_and(|value| value == "RelativeTime")
+        || raw
+            .get("filterType")
+            .is_some_and(|v| v == 7 || v == "RelativeTime")
+        || raw.contains_key("anchor")
+        || raw.contains_key("anchorDate")
+    {
+        return Ok(None);
+    }
+    if [
+        "timeUnitType",
+        "conditions",
+        "includeToday",
+        "operator",
+        "anchor",
+        "anchorDate",
+    ]
+    .iter()
+    .any(|key| payload.contains_key(*key))
+    {
+        return Ok(card
+            .and_then(|target| embedded_filter(payload, target))
+            .map(|item| vec![item]));
+    }
+    let Some(clauses) = native_filter_clauses(raw, tables, work)? else {
+        return Ok(None);
+    };
+    let mut resolved = Vec::with_capacity(clauses.len());
+    for condition in clauses {
+        let Some(semantics) =
+            native_condition_semantics(condition, &aliases, card.as_deref(), tables)?
+        else {
+            return Ok(None);
+        };
+        resolved.push(semantics);
+    }
+    Ok(Some(resolved))
+}
+
+#[test]
+fn relative_and_null_filters_require_exact_operands_and_bindings() {
+    let parse = |raw: Value| {
+        let mut work = Work::new(10000, std::time::Instant::now() + crate::DEADLINE);
+        native_filter_semantics(raw.as_object().unwrap(), &Tables::default(), &mut work).unwrap()
+    };
+    let column = json!({"Column":{"Expression":{"SourceRef":{"Source":"c"}},"Property":"Day"}});
+    let card = |condition: Value| {
+        json!({
+        "field":{"Column":{"Expression":{"SourceRef":{"Entity":"Calendar"}},"Property":"Day"}},
+        "filter":{"From":[{"Name":"c","Entity":"Calendar","Type":0}],"Where":[{"Condition":condition}]}})
+    };
+    let add = |amount: i64, unit: i64, expr: Value| json!({"DateAdd":{"Amount":amount,"TimeUnit":unit,"Expression":expr}});
+    let span = |expr: Value| json!({"DateSpan":{"TimeUnit":0,"Expression":expr}});
+    let now = json!({"Now":{}});
+    let between = |expr: Value| json!({"Between":{"Expression":column,"LowerBound":span(expr),"UpperBound":span(now.clone())}});
+    let bounds = between(add(-10, 3, add(1, 0, now.clone())));
+    let blank = json!({"Not":{"Expression":{"Comparison":{"ComparisonKind":0,"Left":column,"Right":{"Literal":{"Value":"null"}}}}}});
+    let both = parse(card(json!({"And":{"Left":bounds,"Right":blank}}))).unwrap();
+    assert_eq!(both.len(), 2);
+    assert_eq!(both[0].clause_target, "Calendar.Day");
+    assert_eq!(both[0].operator, "relative_date");
+    assert_eq!(json!(both[0].values), json!(["last", 10, "year", true]));
+    assert_eq!(both[1].operator, "is_not_null");
+    assert!(both[1].values.is_empty());
+    let descriptor = json!({"filterType":4,"target":{"table":"Calendar","column":"Day"},
+        "operator":0,"timeUnitsCount":2,"timeUnitType":3,"includeToday":true});
+    assert_eq!(
+        json!(parse(descriptor).unwrap()[0].values),
+        json!(["last", 2, "month", true])
+    );
+    assert!(parse(card(between(add(1, 0, add(-10, 3, now.clone()))))).is_none());
+    let mut mismatch = card(blank.clone());
+    mismatch["field"]["Column"]["Property"] = json!("Other");
+    assert!(parse(mismatch).is_none());
+    let missing = json!({"Not":{"Expression":{"Comparison":{"ComparisonKind":0,"Left":column}}}});
+    assert!(parse(card(json!({"And":{"Left":bounds,"Right":missing}}))).is_none());
+    let mut negated = blank;
+    for (raw, expected) in [
+        (json!("'null'"), json!("null")),
+        (json!("''"), json!("")),
+        (json!(0), json!(0)),
+        (json!(false), json!(false)),
+    ] {
+        negated["Not"]["Expression"]["Comparison"]["Right"]["Literal"]["Value"] = raw;
+        let result = parse(card(negated.clone())).unwrap();
+        assert_eq!(result[0].operator, "not_equals");
+        assert_eq!(result[0].values, vec![expected]);
+    }
+    let mixed = json!({"Not":{"Expression":{"In":{"Expressions":[column],"Values":[[{"Literal":{"Value":"null"}}],[{"Literal":{"Value":"0L"}}]]}}}});
+    let result = parse(card(mixed)).unwrap();
+    assert_eq!(result[0].operator, "not_in");
+    assert_eq!(json!(result[0].values), json!([null, 0]));
+    let null = json!({"Not":{"Expression":{"In":{"Expressions":[column],"Values":[[{"Literal":{"Value":"null"}}]]}}}});
+    assert_eq!(parse(card(null)).unwrap()[0].operator, "is_not_null");
+    let mut advanced = json!({"filterType":0,"target":{"table":"Calendar","column":"Day"},
+        "logicalOperator":"And","conditions":[{"operator":"IsNotBlank"}]});
+    assert_eq!(parse(advanced.clone()).unwrap()[0].operator, "is_not_null");
+    advanced["conditions"][0]["operator"] = json!("IsNotEmptyString");
+    assert!(parse(advanced).is_none());
+    for (key, value) in [
+        ("timeUnitsCount", json!(false)),
+        ("timeUnitsCount", json!(1001)),
+        ("includeToday", json!(1)),
+        ("filterType", json!(7)),
+        ("anchor", json!("LastDataDate")),
+    ] {
+        let mut invalid = json!({"filterType":4,"target":{"table":"Calendar","column":"Day"},
+            "operator":"InNext","timeUnitsCount":1,"timeUnitType":2,"includeToday":false});
+        invalid[key] = value;
+        assert!(parse(invalid).is_none());
+    }
+}

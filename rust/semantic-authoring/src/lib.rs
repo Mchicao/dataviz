@@ -1,0 +1,21 @@
+pub mod authoring;
+pub mod batch;
+pub mod coherence;
+pub mod cost;
+pub mod interaction;
+pub mod ir;
+pub mod model;
+pub mod presentation;
+pub mod protocol;
+pub mod safety;
+pub mod value;
+
+pub use authoring::{Change, ChangeKind, OpKind, Operation, diff, materialize};
+pub use batch::{Batch, BatchRequest, materialize_batch};
+pub use coherence::validate_coherence;
+pub use cost::{CostBudgets, estimate_custom_visual, estimate_presentation_operations};
+pub use interaction::{InteractionOperation, materialize_interactions, parse_interaction};
+pub use model::{MODEL_SCHEMA_VERSION, SemanticModel, Target};
+pub use presentation::{PresentationOperation, materialize_presentation, parse_presentation};
+pub use protocol::{PROTOCOL, error_response, handle_request};
+pub use value::{Budget, DEFAULT_BUDGET, EngineError, Status};

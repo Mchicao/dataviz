@@ -1,0 +1,280 @@
+name: dataviz-g2a
+
+services:
+  db:
+    image: postgres:17.5-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?required}
+      DATAVIZ_DB_ADMIN_PASSWORD: ${DATAVIZ_DB_ADMIN_PASSWORD:?required}
+      DATAVIZ_DB_RUNTIME_PASSWORD: ${DATAVIZ_DB_RUNTIME_PASSWORD:?required}
+      LOGTO_DB_PASSWORD: ${LOGTO_DB_PASSWORD:?required}
+    volumes:
+      - ./db-init:/docker-entrypoint-initdb.d:ro
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    mem_limit: ${DATAVIZ_DB_MEM_LIMIT:-1024m}
+    pids_limit: ${DATAVIZ_DB_PIDS_LIMIT:-512}
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    networks:
+      - backend
+
+  migrate:
+    build:
+      context: ../..
+      dockerfile: deploy/g2a/Dockerfile.api
+    command: ["python", "-m", "apps.dataviz_service", "migrate"]
+    environment:
+      DATAVIZ_ADMIN_DATABASE_URL: postgresql://dataviz_admin:${DATAVIZ_DB_ADMIN_PASSWORD:?required}@db:5432/dataviz
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+    mem_limit: ${DATAVIZ_INIT_MEM_LIMIT:-256m}
+    pids_limit: ${DATAVIZ_INIT_PIDS_LIMIT:-128}
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - backend
+
+  db-grants:
+    image: postgres:17.5-alpine
+    command:
+      - sh
+      - -c
+      - |
+        psql "$$DATAVIZ_ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 <<-'SQL'
+        GRANT CONNECT ON DATABASE dataviz TO dataviz_runtime;
+        GRANT USAGE ON SCHEMA public TO dataviz_runtime;
+        GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO dataviz_runtime;
+        GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO dataviz_runtime;
+        SQL
+    environment:
+      DATAVIZ_ADMIN_DATABASE_URL: postgresql://dataviz_admin:${DATAVIZ_DB_ADMIN_PASSWORD:?required}@db:5432/dataviz
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: "no"
+    mem_limit: ${DATAVIZ_INIT_MEM_LIMIT:-256m}
+    pids_limit: ${DATAVIZ_INIT_PIDS_LIMIT:-128}
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - backend
+
+  minio:
+    image: bitnamilegacy/minio:2024.11.7
+    environment:
+      MINIO_ROOT_USER: ${DATAVIZ_S3_ACCESS_KEY_ID:?required}
+      MINIO_ROOT_PASSWORD: ${DATAVIZ_S3_SECRET_ACCESS_KEY:?required}
+    volumes:
+      - minio-data:/bitnami/minio
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+    mem_limit: ${DATAVIZ_MINIO_MEM_LIMIT:-1024m}
+    pids_limit: ${DATAVIZ_MINIO_PIDS_LIMIT:-256}
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    networks:
+      - backend
+
+  minio-init:
+    image: bitnamilegacy/minio-client:2024.11.5
+    entrypoint: ["/bin/bash"]
+    command:
+      - -c
+      - |
+        until mc alias set local http://minio:9000 "$$DATAVIZ_S3_ACCESS_KEY_ID" "$$DATAVIZ_S3_SECRET_ACCESS_KEY"; do
+          echo "Waiting for MinIO service..."
+          sleep 1
+        done
+        mc mb --ignore-existing local/${DATAVIZ_S3_BUCKET:-dataviz-artifacts}
+    environment:
+      DATAVIZ_S3_ACCESS_KEY_ID: ${DATAVIZ_S3_ACCESS_KEY_ID:?required}
+      DATAVIZ_S3_SECRET_ACCESS_KEY: ${DATAVIZ_S3_SECRET_ACCESS_KEY:?required}
+    depends_on:
+      minio:
+        condition: service_healthy
+    restart: "no"
+    mem_limit: ${DATAVIZ_INIT_MEM_LIMIT:-256m}
+    pids_limit: ${DATAVIZ_INIT_PIDS_LIMIT:-128}
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - backend
+
+  api:
+    build:
+      context: ../..
+      dockerfile: deploy/g2a/Dockerfile.api
+    command: ["python", "-m", "apps.dataviz_service", "serve"]
+    volumes:
+      - snapshot-cache:/var/cache/dataviz
+    environment:
+      DATAVIZ_SNAPSHOT_STAGING_DIRECTORY: /var/cache/dataviz/snapshots
+      DATAVIZ_DUCKDB_WORK_DIR: /var/cache/dataviz/api-duckdb
+      DATAVIZ_DATABASE_URL: postgresql://dataviz_runtime:${DATAVIZ_DB_RUNTIME_PASSWORD:?required}@db:5432/dataviz
+      DATAVIZ_JWKS_JSON: ${DATAVIZ_JWKS_JSON:?required}
+      DATAVIZ_OIDC_AUDIENCES: ${DATAVIZ_OIDC_AUDIENCES:?required}
+      DATAVIZ_CORS_ORIGINS: ${DATAVIZ_CORS_ORIGINS:-http://localhost:8780}
+      DATAVIZ_ALLOWED_HOSTS: ${DATAVIZ_ALLOWED_HOSTS:-localhost}
+      DATAVIZ_CONNECTOR_CREDENTIALS_KEY: ${DATAVIZ_CONNECTOR_CREDENTIALS_KEY:-}
+      DATAVIZ_RELATIONSHIP_MODE: ${DATAVIZ_RELATIONSHIP_MODE:-python}
+      DATAVIZ_RELATIONSHIP_BINARY: /app/rust/target/release/dataviz-relationship-runtime
+      DATAVIZ_TABULAR_INGEST_MODE: ${DATAVIZ_TABULAR_INGEST_MODE:-python}
+      DATAVIZ_TABULAR_INGEST_BINARY: /app/rust/target/release/dataviz-tabular-ingest
+      DATAVIZ_S3_ENDPOINT_URL: http://minio:9000
+      DATAVIZ_S3_BUCKET: ${DATAVIZ_S3_BUCKET:-dataviz-artifacts}
+      DATAVIZ_S3_ACCESS_KEY_ID: ${DATAVIZ_S3_ACCESS_KEY_ID:?required}
+      DATAVIZ_S3_SECRET_ACCESS_KEY: ${DATAVIZ_S3_SECRET_ACCESS_KEY:?required}
+      DATAVIZ_S3_ALLOW_HTTP: "true"
+    depends_on:
+      db:
+        condition: service_healthy
+      db-grants:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "/usr/local/bin/dataviz-healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    restart: unless-stopped
+    mem_limit: ${DATAVIZ_API_MEM_LIMIT:-1536m}
+    pids_limit: ${DATAVIZ_API_PIDS_LIMIT:-512}
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,noexec,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - frontend
+      - backend
+
+  worker:
+    build:
+      context: ../..
+      dockerfile: deploy/g2a/Dockerfile.api
+    command: ["python", "-m", "apps.dataviz_service", "worker"]
+    volumes:
+      - snapshot-cache:/var/cache/dataviz
+    environment:
+      DATAVIZ_SNAPSHOT_STAGING_DIRECTORY: /var/cache/dataviz/snapshots
+      DATAVIZ_DUCKDB_WORK_DIR: /var/cache/dataviz/worker-duckdb
+      DATAVIZ_POWERBI_EMBEDDED_M_DECODER_PATH: /app/rust/target/release/embedded
+      DATAVIZ_RELATIONSHIP_MODE: ${DATAVIZ_RELATIONSHIP_MODE:-python}
+      DATAVIZ_RELATIONSHIP_BINARY: /app/rust/target/release/dataviz-relationship-runtime
+      DATAVIZ_DATABASE_URL: postgresql://dataviz_runtime:${DATAVIZ_DB_RUNTIME_PASSWORD:?required}@db:5432/dataviz
+      DATAVIZ_CONNECTOR_CREDENTIALS_KEY: ${DATAVIZ_CONNECTOR_CREDENTIALS_KEY:-}
+      DATAVIZ_S3_ENDPOINT_URL: http://minio:9000
+      DATAVIZ_S3_BUCKET: ${DATAVIZ_S3_BUCKET:-dataviz-artifacts}
+      DATAVIZ_S3_ACCESS_KEY_ID: ${DATAVIZ_S3_ACCESS_KEY_ID:?required}
+      DATAVIZ_S3_SECRET_ACCESS_KEY: ${DATAVIZ_S3_SECRET_ACCESS_KEY:?required}
+      DATAVIZ_S3_ALLOW_HTTP: "true"
+      DATAVIZ_WORKER_TENANTS: ${DATAVIZ_WORKER_TENANTS:?required}
+      DATAVIZ_WORKER_IDLE_SECONDS: ${DATAVIZ_WORKER_IDLE_SECONDS:-15}
+      DATAVIZ_WORKER_FALLBACK_SECONDS: ${DATAVIZ_WORKER_FALLBACK_SECONDS:-60}
+    depends_on:
+      db:
+        condition: service_healthy
+      db-grants:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+    healthcheck:
+      disable: true
+    restart: unless-stopped
+    mem_limit: ${DATAVIZ_WORKER_MEM_LIMIT:-3g}
+    pids_limit: ${DATAVIZ_WORKER_PIDS_LIMIT:-512}
+    read_only: true
+    tmpfs:
+      - /tmp:size=1g,noexec,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - backend
+
+  web:
+    build:
+      context: ../..
+      dockerfile: deploy/g2a/Dockerfile.web
+    ports:
+      - "${DATAVIZ_BIND_ADDRESS:-127.0.0.1}:${DATAVIZ_WEB_PORT:-8780}:80"
+    depends_on:
+      - api
+    restart: unless-stopped
+    mem_limit: ${DATAVIZ_WEB_MEM_LIMIT:-256m}
+    pids_limit: ${DATAVIZ_WEB_PIDS_LIMIT:-128}
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - frontend
+
+  logto:
+    image: svhd/logto:1.44.0
+    entrypoint: ["sh", "-c", "npm run cli db seed -- --swe && npm start"]
+    environment:
+      DB_URL: postgresql://logto:${LOGTO_DB_PASSWORD:?required}@db:5432/logto
+      ENDPOINT: ${LOGTO_ENDPOINT:-http://localhost:8781}
+      ADMIN_ENDPOINT: ${LOGTO_ADMIN_ENDPOINT:-http://localhost:8782}
+    ports:
+      - "${DATAVIZ_BIND_ADDRESS:-127.0.0.1}:${LOGTO_PORT:-8781}:3001"
+      - "${DATAVIZ_BIND_ADDRESS:-127.0.0.1}:${LOGTO_ADMIN_PORT:-8782}:3002"
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+    mem_limit: ${DATAVIZ_LOGTO_MEM_LIMIT:-1024m}
+    pids_limit: ${DATAVIZ_LOGTO_PIDS_LIMIT:-256}
+    networks:
+      - frontend
+      - backend
+
+networks:
+  frontend: {}
+  backend:
+    internal: true
+
+volumes:
+  db-data: {}
+  minio-data: {}
+  snapshot-cache: {}

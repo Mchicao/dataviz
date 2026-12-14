@@ -1,0 +1,164 @@
+name: dataviz
+
+services:
+  postgres:
+    image: postgres:17.5-alpine
+    environment:
+      POSTGRES_DB: dataviz
+      POSTGRES_USER: dataviz_owner
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets:
+      - postgres_password
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dataviz_owner -d dataviz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    mem_limit: ${DATAVIZ_DB_MEM_LIMIT:-1024m}
+    pids_limit: ${DATAVIZ_DB_PIDS_LIMIT:-512}
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    networks:
+      - backend
+
+  migrate:
+    build:
+      context: ../..
+      dockerfile: deploy/compose/Dockerfile
+    command: ["python", "-m", "apps.dataviz_service", "migrate"]
+    environment:
+      DATAVIZ_ADMIN_DATABASE_URL_FILE: /run/secrets/admin_database_url
+    secrets:
+      - admin_database_url
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    mem_limit: ${DATAVIZ_INIT_MEM_LIMIT:-256m}
+    pids_limit: ${DATAVIZ_INIT_PIDS_LIMIT:-128}
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - backend
+
+  dataviz-service:
+    build:
+      context: ../..
+      dockerfile: deploy/compose/Dockerfile
+    environment:
+      DATAVIZ_DATABASE_URL_FILE: /run/secrets/database_url
+      DATAVIZ_JWKS_JSON_FILE: /run/secrets/jwks_json
+      DATAVIZ_OIDC_AUDIENCES: ${DATAVIZ_OIDC_AUDIENCES:?required}
+      DATAVIZ_CORS_ORIGINS: ${DATAVIZ_CORS_ORIGINS:?required}
+      DATAVIZ_ALLOWED_HOSTS: ${DATAVIZ_ALLOWED_HOSTS:?required}
+      DATAVIZ_S3_ENDPOINT_URL: ${DATAVIZ_S3_ENDPOINT_URL:?required}
+      DATAVIZ_S3_BUCKET: ${DATAVIZ_S3_BUCKET:?required}
+      DATAVIZ_S3_ACCESS_KEY_ID_FILE: /run/secrets/s3_access_key
+      DATAVIZ_S3_SECRET_ACCESS_KEY_FILE: /run/secrets/s3_secret_key
+      DATAVIZ_S3_ALLOW_HTTP: ${DATAVIZ_S3_ALLOW_HTTP:-false}
+    secrets:
+      - database_url
+      - jwks_json
+      - s3_access_key
+      - s3_secret_key
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${DATAVIZ_BIND_ADDRESS:-127.0.0.1}:${PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/readyz', timeout=2).read()"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+    mem_limit: ${DATAVIZ_API_MEM_LIMIT:-1536m}
+    pids_limit: ${DATAVIZ_API_PIDS_LIMIT:-512}
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,noexec,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - frontend
+      - backend
+
+  dataviz-worker:
+    build:
+      context: ../..
+      dockerfile: deploy/compose/Dockerfile
+    command: ["python", "-m", "apps.dataviz_service", "worker"]
+    environment:
+      DATAVIZ_DATABASE_URL_FILE: /run/secrets/database_url
+      DATAVIZ_S3_ENDPOINT_URL: ${DATAVIZ_S3_ENDPOINT_URL:?required}
+      DATAVIZ_S3_BUCKET: ${DATAVIZ_S3_BUCKET:?required}
+      DATAVIZ_S3_ACCESS_KEY_ID_FILE: /run/secrets/s3_access_key
+      DATAVIZ_S3_SECRET_ACCESS_KEY_FILE: /run/secrets/s3_secret_key
+      DATAVIZ_S3_ALLOW_HTTP: ${DATAVIZ_S3_ALLOW_HTTP:-false}
+      DATAVIZ_WORKER_TENANTS: ${DATAVIZ_WORKER_TENANTS:?required}
+    secrets:
+      - database_url
+      - s3_access_key
+      - s3_secret_key
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+    restart: unless-stopped
+    mem_limit: ${DATAVIZ_WORKER_MEM_LIMIT:-3g}
+    pids_limit: ${DATAVIZ_WORKER_PIDS_LIMIT:-512}
+    read_only: true
+    tmpfs:
+      - /tmp:size=1g,noexec,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - backend
+
+networks:
+  frontend: {}
+  backend:
+    internal: true
+
+volumes:
+  postgres-data: {}
+
+secrets:
+  postgres_password:
+    file: ./secrets/postgres_password
+  database_url:
+    file: ./secrets/database_url
+  admin_database_url:
+    file: ./secrets/admin_database_url
+  jwks_json:
+    file: ./secrets/jwks_json
+  s3_access_key:
+    file: ./secrets/s3_access_key
+  s3_secret_key:
+    file: ./secrets/s3_secret_key

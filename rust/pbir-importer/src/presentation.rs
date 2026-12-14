@@ -1,0 +1,419 @@
+use crate::{
+    InputLimits, Result, ensure_contained, entries, is_contained_dir, is_contained_file, name,
+    node, read_json,
+};
+use serde_json::{Map, Value, json};
+use std::path::Path;
+
+fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::Number(number) => number.as_f64().is_none_or(|n| n != 0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+    }
+}
+
+fn label(value: Option<&Value>, fallback: &str) -> Result<String> {
+    match value.filter(|v| truthy(v)) {
+        None => Ok(fallback.to_owned()),
+        Some(Value::String(text)) => Ok(text.clone()),
+        Some(_) => Err("Non-string presentation labels are outside the Rust PBIP import".into()),
+    }
+}
+
+fn object(value: Value) -> Result<Map<String, Value>> {
+    match value {
+        Value::Object(map) => Ok(map),
+        _ => Err("Non-object PBIR documents are outside the Rust PBIP import".into()),
+    }
+}
+
+fn optional_object(path: &Path, root: &Path, limits: &InputLimits) -> Result<Map<String, Value>> {
+    if is_contained_file(path, root)? {
+        object(read_json(path, root, limits)?)
+    } else {
+        Ok(Map::new())
+    }
+}
+
+fn payload(data: Map<String, Value>) -> Value {
+    if data.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(data)
+    }
+}
+
+fn filter_items(data: &Map<String, Value>) -> Vec<Value> {
+    data.get("filterConfig")
+        .and_then(Value::as_object)
+        .and_then(|config| config.get("filters"))
+        .and_then(Value::as_array)
+        .or_else(|| data.get("filters").and_then(Value::as_array))
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn filter_nodes(data: &Map<String, Value>, report: &str, scope: &[&str]) -> Result<Vec<Value>> {
+    filter_items(data)
+        .into_iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let map = item
+                .as_object()
+                .ok_or("Non-object filters are outside the Rust PBIP import")?;
+            let display = map
+                .get("displayName")
+                .filter(|v| truthy(v))
+                .or_else(|| map.get("name"));
+            let label = label(display, &format!("filter_{index}"))?;
+            let index = index.to_string();
+            let path: Vec<&str> = ["report", report]
+                .into_iter()
+                .chain(scope.iter().copied())
+                .chain(["filter", index.as_str()])
+                .collect();
+            node("filter", "filter", &label, &path, json!({}), item, vec![])
+        })
+        .collect()
+}
+
+pub(crate) fn report(report: &Path, root: &Path, limits: &InputLimits) -> Result<Value> {
+    let report = ensure_contained(report, root, false)?;
+    let report_name = name(&report)?;
+    let definition = report.join("definition");
+    if !is_contained_dir(&definition, root, false)? {
+        return Err("PbixProj report layouts are outside the Rust PBIP import".into());
+    }
+    let mut nodes = Vec::new();
+    let report_json = definition.join("report.json");
+    if is_contained_file(&report_json, root)? {
+        let data = object(read_json(&report_json, root, limits)?)?;
+        let filters = filter_nodes(&data, report_name, &["report"])?;
+        nodes.push(node(
+            "unknown",
+            "report_config",
+            "report.json",
+            &["report", report_name, "config"],
+            json!({}),
+            Value::Object(data),
+            vec![],
+        )?);
+        nodes.extend(filters);
+    }
+    let pages_dir = definition.join("pages");
+    if is_contained_dir(&pages_dir, root, false)? {
+        let pages_json = pages_dir.join("pages.json");
+        if is_contained_file(&pages_json, root)? {
+            let data = object(read_json(&pages_json, root, limits)?)?;
+            let order = match data.get("pageOrder") {
+                None => json!([]),
+                Some(order @ Value::Array(_)) => order.clone(),
+                Some(_) => return Err("Non-array pageOrder is outside the Rust PBIP import".into()),
+            };
+            nodes.push(node(
+                "unknown",
+                "pages_metadata",
+                "pages.json",
+                &["report", report_name, "pages"],
+                json!({"page_order":order}),
+                Value::Object(data),
+                vec![],
+            )?);
+        }
+        for page in entries(&pages_dir, root, limits)?
+            .into_iter()
+            .filter(|p| p.is_dir())
+        {
+            nodes.push(page_node(&page, root, report_name, limits)?);
+        }
+    }
+    node(
+        "datasource",
+        "report",
+        report_name,
+        &["report", report_name],
+        json!({"format":"pbir"}),
+        Value::Null,
+        nodes,
+    )
+}
+
+fn page_node(page: &Path, root: &Path, report: &str, limits: &InputLimits) -> Result<Value> {
+    let id = name(page)?;
+    let data = optional_object(&page.join("page.json"), root, limits)?;
+    let label = label(data.get("displayName"), id)?;
+    let mut children = Vec::new();
+    let visuals = page.join("visuals");
+    if is_contained_dir(&visuals, root, false)? {
+        for vdir in entries(&visuals, root, limits)?
+            .into_iter()
+            .filter(|p| p.is_dir())
+        {
+            children.push(visual(&vdir, root, report, id, limits)?);
+        }
+    }
+    children.extend(filter_nodes(&data, report, &["page", id])?);
+    let attributes = json!({"page_id":id,"width":data.get("width").cloned().unwrap_or(Value::Null),
+        "height":data.get("height").cloned().unwrap_or(Value::Null)});
+    node(
+        "page",
+        "page",
+        &label,
+        &["report", report, "page", id],
+        attributes,
+        payload(data),
+        children,
+    )
+}
+
+fn exact_keys(value: &Value, keys: &[&str]) -> Option<Map<String, Value>> {
+    value
+        .as_object()
+        .filter(|map| map.len() == keys.len() && keys.iter().all(|key| map.contains_key(*key)))
+        .cloned()
+}
+
+fn source_entity(expression: &Value) -> Option<String> {
+    exact_keys(expression, &["SourceRef"])
+        .and_then(|map| exact_keys(&map["SourceRef"], &["Entity"]))
+        .and_then(|source| source["Entity"].as_str().map(str::to_owned))
+        .filter(|entity| !entity.is_empty())
+}
+
+pub(crate) fn group_ref(expression: &Value) -> Result<(String, String, Vec<String>)> {
+    let group = exact_keys(expression, &["Expression", "Property", "GroupedColumns"])
+        .ok_or("Unsupported PBIR projection: GroupRef shape")?;
+    let entity = source_entity(&group["Expression"]);
+    let target = group["Property"].as_str().filter(|name| !name.is_empty());
+    let (Some(entity), Some(target)) = (entity, target) else {
+        return Err("Unsupported PBIR projection: GroupRef identity".into());
+    };
+    let grouped = group["GroupedColumns"]
+        .as_array()
+        .filter(|items| !items.is_empty())
+        .ok_or("Unsupported PBIR projection: GroupRef grouped columns")?;
+    let mut dependencies: Vec<String> = Vec::new();
+    for item in grouped {
+        let column = exact_keys(item, &["Column"])
+            .and_then(|item| exact_keys(&item["Column"], &["Expression", "Property"]))
+            .filter(|column| source_entity(&column["Expression"]).as_ref() == Some(&entity));
+        let name = column
+            .as_ref()
+            .and_then(|column| column["Property"].as_str())
+            .filter(|name| !name.is_empty() && *name != target)
+            .filter(|name| !dependencies.iter().any(|seen| seen == name))
+            .ok_or("Unsupported PBIR projection: GroupRef grouped column")?;
+        dependencies.push(name.to_owned());
+    }
+    Ok((entity, target.to_owned(), dependencies))
+}
+
+pub(crate) const NUMERIC_AGGREGATES: [&str; 2] = ["sum", "avg"];
+
+pub(crate) fn aggregation(expression: &Value) -> Result<(String, String, &'static str)> {
+    let aggregation = exact_keys(expression, &["Expression", "Function"])
+        .ok_or("Unsupported PBIR projection: Aggregation shape")?;
+    let operation = aggregation["Function"]
+        .as_u64()
+        .and_then(|code| usize::try_from(code).ok())
+        .and_then(|code| {
+            ["sum", "avg", "count_distinct", "min", "max", "count"]
+                .get(code)
+                .copied()
+        });
+    let column = exact_keys(&aggregation["Expression"], &["Column"])
+        .and_then(|argument| exact_keys(&argument["Column"], &["Expression", "Property"]));
+    let (Some(operation), Some(column)) = (operation, column) else {
+        return Err("Unsupported PBIR projection: Aggregation function or argument".into());
+    };
+    let entity = source_entity(&column["Expression"]);
+    let property = column["Property"].as_str().filter(|name| !name.is_empty());
+    let (Some(entity), Some(property)) = (entity, property) else {
+        return Err("Unsupported PBIR projection identity".into());
+    };
+    Ok((entity, property.to_owned(), operation))
+}
+
+pub(crate) fn hierarchy_level(expression: &Value) -> Result<Vec<String>> {
+    let projection = exact_keys(expression, &["Expression", "Level"])
+        .ok_or("Unsupported PBIR projection: HierarchyLevel shape")?;
+    let hierarchy = exact_keys(&projection["Expression"], &["Hierarchy"])
+        .and_then(|source| exact_keys(&source["Hierarchy"], &["Expression", "Hierarchy"]))
+        .ok_or("Unsupported PBIR projection: HierarchyLevel source")?;
+    let name = hierarchy["Hierarchy"]
+        .as_str()
+        .filter(|name| !name.is_empty());
+    let level = projection["Level"]
+        .as_str()
+        .filter(|level| !level.is_empty());
+    let (Some(name), Some(level)) = (name, level) else {
+        return Err("Unsupported PBIR projection identity".into());
+    };
+    if let Some(entity) = source_entity(&hierarchy["Expression"]) {
+        return Ok(vec![entity, name.to_owned(), level.to_owned()]);
+    }
+    let variation = exact_keys(&hierarchy["Expression"], &["PropertyVariationSource"])
+        .and_then(|owner| {
+            exact_keys(
+                &owner["PropertyVariationSource"],
+                &["Expression", "Name", "Property"],
+            )
+        })
+        .ok_or("Unsupported PBIR projection identity")?;
+    let entity = source_entity(&variation["Expression"]);
+    let label = variation["Name"].as_str().filter(|label| !label.is_empty());
+    let column = variation["Property"]
+        .as_str()
+        .filter(|column| !column.is_empty());
+    let (Some(entity), Some(label), Some(column)) = (entity, label, column) else {
+        return Err("Unsupported PBIR projection identity".into());
+    };
+    Ok(vec![
+        entity,
+        column.to_owned(),
+        label.to_owned(),
+        name.to_owned(),
+        level.to_owned(),
+    ])
+}
+
+pub(crate) fn projection_config(data: &Map<String, Value>) -> Result<Option<Value>> {
+    let Some(Value::Object(visual)) = data.get("visual") else {
+        return Ok(None);
+    };
+    let Some(Value::Object(state)) = visual.get("query").and_then(|q| q.get("queryState")) else {
+        return Ok(None);
+    };
+    if state.is_empty() {
+        return Ok(None);
+    }
+    let mut projections = Map::new();
+    for (role, bucket) in state {
+        let items = bucket
+            .get("projections")
+            .and_then(Value::as_array)
+            .filter(|_| bucket.is_object())
+            .ok_or("Unsupported PBIR projection bucket")?;
+        let mut normalized = Vec::new();
+        for item in items {
+            let field = item
+                .get("field")
+                .and_then(Value::as_object)
+                .filter(|field| item.is_object() && field.len() == 1)
+                .ok_or("Unsupported PBIR projection field")?;
+            let (kind, expression) = field
+                .iter()
+                .next()
+                .ok_or("Unsupported PBIR projection field")?;
+            if kind == "GroupRef" {
+                let (entity, property, _) = group_ref(expression)?;
+                normalized.push(
+                    json!({"queryRef": format!("'{}'[{property}]", entity.replace('\'', "''"))}),
+                );
+                continue;
+            }
+            if kind == "HierarchyLevel" {
+                let key = hierarchy_level(expression)?;
+                normalized.push(json!({
+                    "queryRef": format!("'{}'[{}]", key[0].replace('\'', "''"), key[1]),
+                    "hierarchy_level": key[key.len() - 1],
+                }));
+                continue;
+            }
+            if kind == "Aggregation" {
+                let (entity, property, operation) = aggregation(expression)?;
+                normalized.push(json!({
+                    "queryRef": format!("'{}'[{property}]", entity.replace('\'', "''")),
+                    "aggregation": operation,
+                }));
+                continue;
+            }
+            if !matches!(kind.as_str(), "Column" | "Measure") || !expression.is_object() {
+                return Err(
+                    "Unsupported PBIR projection expression; requires Column, Measure, GroupRef, Aggregation or HierarchyLevel"
+                        .into(),
+                );
+            }
+            let expression = exact_keys(expression, &["Expression", "Property"])
+                .ok_or("Unsupported PBIR projection identity")?;
+            let entity = source_entity(&expression["Expression"]);
+            let property = expression
+                .get("Property")
+                .and_then(Value::as_str)
+                .filter(|property| !property.is_empty());
+            let (Some(entity), Some(property)) = (entity, property) else {
+                return Err("Unsupported PBIR projection identity".into());
+            };
+            normalized
+                .push(json!({"queryRef": format!("'{}'[{property}]", entity.replace('\'', "''"))}));
+        }
+        projections.insert(role.clone(), Value::Array(normalized));
+    }
+    let visual_type = visual.get("visualType").cloned().unwrap_or(json!(""));
+    Ok(Some(
+        json!({"singleVisual": {"visualType": visual_type, "projections": projections}}),
+    ))
+}
+
+fn visual_title(data: &Map<String, Value>) -> String {
+    let empty = Value::Null;
+    let title = data
+        .get("visual")
+        .and_then(|v| v.get("visualContainerObjects"))
+        .and_then(|v| v.get("title"))
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        .unwrap_or(&empty);
+    let mut value = title;
+    for key in ["properties", "text", "expr", "Literal", "Value"] {
+        value = value.get(key).unwrap_or(&empty);
+    }
+    match value.as_str() {
+        Some(text) if text.len() >= 2 && text.starts_with('\'') && text.ends_with('\'') => {
+            text[1..text.len() - 1].replace("''", "'")
+        }
+        _ => String::new(),
+    }
+}
+
+fn visual(
+    vdir: &Path,
+    root: &Path,
+    report: &str,
+    page: &str,
+    limits: &InputLimits,
+) -> Result<Value> {
+    let id = name(vdir)?;
+    let mut data = optional_object(&vdir.join("visual.json"), root, limits)?;
+    if let Some(config) = projection_config(&data)? {
+        data.insert("config".into(), config);
+    }
+    let visual_type = match data.get("visual") {
+        Some(Value::Object(visual)) => match visual.get("visualType") {
+            None => String::new(),
+            Some(Value::String(text)) => text.clone(),
+            Some(_) => return Err("Non-string visualType is outside the Rust PBIP import".into()),
+        },
+        _ => String::new(),
+    };
+    let title = visual_title(&data);
+    let label = [title.as_str(), visual_type.as_str(), id]
+        .into_iter()
+        .find(|text| !text.is_empty())
+        .unwrap_or(id)
+        .to_owned();
+    let filters = filter_nodes(&data, report, &["page", page, "visual", id])?;
+    node(
+        "visual",
+        "visual",
+        &label,
+        &["report", report, "page", page, "visual", id],
+        json!({"visual_id":id,"visual_type":visual_type}),
+        payload(data),
+        filters,
+    )
+}

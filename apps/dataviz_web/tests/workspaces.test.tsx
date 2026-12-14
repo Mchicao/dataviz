@@ -1,0 +1,215 @@
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { InvitationAccept, takeInviteToken, WorkspaceApi, WorkspaceCatalog } from '../src/workspaces';
+
+type Role = 'viewer' | 'editor' | 'owner';
+interface Call { method: string; path: string; headers: Record<string, string>; body: unknown }
+
+const caps = (role: Role) => ({ edit: role !== 'viewer', manage: role === 'owner', publish: role === 'owner', request_publish: role !== 'viewer', view: true });
+const TOKEN = 'T'.repeat(43);
+
+function fakeService(options: { role?: Role; workspaces?: number; failFirst?: string } = {}) {
+  const role = options.role ?? 'owner';
+  const calls: Call[] = [];
+  let failures = new Set(options.failFirst ? [options.failFirst] : []);
+  const members = [
+    { granted_at: null, is_self: true, permissions: [], principal_id: 'owner-sub', role: 'owner' },
+    { granted_at: null, is_self: false, permissions: [], principal_id: 'vera-sub', role: 'viewer' },
+  ];
+  const invitations: unknown[] = [];
+  const projects = [
+    { capabilities: caps(role), created_at: '2026-11-01T00:00:00Z', description: 'Monthly revenue', id: 'p1', name: 'Revenue', role,
+      draft: role === 'viewer' ? null : { has_unpublished_changes: true, updated_at: '2026-11-10T00:00:00Z', version_id: 'ver-draft-2', version_number: 2 },
+      published: { published_at: '2026-11-05T00:00:00Z', version_id: 'ver-pub-1', version_number: 1 } },
+  ];
+  let conflictOnce = true;
+  const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
+  const fetchImpl = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+    const path = String(url).replace('https://api.test', '');
+    const method = init?.method ?? 'GET';
+    const headers = Object.fromEntries(Object.entries((init?.headers ?? {}) as Record<string, string>));
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    calls.push({ body, headers, method, path });
+    const key = `${method} ${path.split('?')[0]}`;
+    if (failures.has(key)) { failures = new Set(); throw new TypeError('network down'); }
+    if (headers.Authorization !== 'Bearer access-token') { return json(401, { error: 'OIDC_TOKEN_INVALID' }); }
+    if (key === 'GET /api/workspaces') {
+      return json(200, { items: Array.from({ length: options.workspaces ?? 1 }, () => ({ can_create_project: role !== 'viewer', capabilities: caps(role), id: 'tenant_a', name: 'Acme Analytics', role })) });
+    }
+    if (key === 'GET /api/workspaces/tenant_a/projects') { return json(200, { items: projects, next_cursor: null, workspace_id: 'tenant_a' }); }
+    if (key === 'POST /api/workspaces/tenant_a/projects') {
+      if (role === 'viewer') { return json(403, { error: 'ACCESS_DENIED' }); }
+      return json(201, { project: { capabilities: caps('owner'), created_at: '2026-11-11T00:00:00Z', description: null, draft: { has_unpublished_changes: true, updated_at: '2026-11-11T00:00:00Z', version_id: 'ver-new', version_number: 1 }, id: 'prj_new', name: (body as { name: string }).name, published: null, role: 'owner' }, replayed: false });
+    }
+    if (role !== 'owner' && /members|invitations/.test(path)) { return json(403, { error: 'ACCESS_DENIED' }); }
+    if (key.endsWith('/members')) { return json(200, { items: members, next_cursor: null }); }
+    if (key.endsWith('/members/role')) {
+      if (conflictOnce) { conflictOnce = false; return json(409, { error: 'MEMBERSHIP_CONFLICT' }); }
+      const request = body as { principal_id: string; role: Role; expected_role: Role };
+      return json(200, { previous_role: request.expected_role, principal_id: request.principal_id, retains_workspace_access: true, role: request.role });
+    }
+    if (key.endsWith('/members/remove')) {
+      return json(200, { previous_role: 'viewer', principal_id: (body as { principal_id: string }).principal_id, retains_workspace_access: false, role: null });
+    }
+    if (key.endsWith('/invitations') && method === 'GET') { return json(200, { items: invitations }); }
+    if (key.endsWith('/invitations')) {
+      const invitation = { created_at: '2026-11-11T00:00:00Z', created_by: 'owner-sub', expires_at: '2026-11-14T00:00:00Z', id: 'inv_1', invitee_principal_id: null, label: (body as { label: string | null }).label, resource_id: 'tenant_a', role: (body as { role: string }).role, scope: 'organization' };
+      invitations.push(invitation);
+      return json(201, { accept_url: `https://app.example/#invite=${TOKEN}`, delivery: { status: 'not_configured' }, invitation, token: TOKEN });
+    }
+    if (key.endsWith('/revoke')) { invitations.length = 0; return json(200, { revoked: true }); }
+    if (key === 'POST /api/workspace-invitations/accept') {
+      return (body as { token: string }).token === TOKEN && calls.filter((c) => c.path.endsWith('/accept')).length === 1
+        ? json(200, { project_id: null, role: 'editor', scope: 'organization', workspace_id: 'tenant_a' })
+        : json(410, { error: 'INVITATION_USED' });
+    }
+    return json(404, { error: 'NOT_FOUND' });
+  });
+  const api = new WorkspaceApi({ apiBaseUrl: 'https://api.test/', fetchImpl: fetchImpl as unknown as typeof fetch, getAccessToken: () => 'access-token' });
+  return { api, calls, fetchImpl };
+}
+
+afterEach(() => { cleanup(); window.history.replaceState(null, '', '/'); });
+
+describe('workspace catalog', () => {
+  it('shows a viewer only published work, with no edit, share or draft data', async () => {
+    const { api, calls } = fakeService({ role: 'viewer' });
+    render(<WorkspaceCatalog api={api} locale="en" />);
+    expect(screen.getByRole('status').textContent).toBe('Loading workspace…');
+    const table = await screen.findByRole('table');
+    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Acme Analytics');
+    expect(within(table).queryByRole('columnheader', { name: 'Draft' })).toBeNull();
+    expect(screen.getByRole('link', { name: 'View: Revenue' }).getAttribute('href')).toBe('?mode=viewer&version=ver-pub-1');
+    expect(screen.queryByRole('link', { name: /Edit/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Share|New project|Members/ })).toBeNull();
+    expect(document.body.textContent).not.toContain('ver-draft');
+    expect(calls.every((call) => call.headers.Authorization === 'Bearer access-token')).toBe(true);
+  });
+
+  it('shows editors the draft state and an editor link', async () => {
+    const { api } = fakeService({ role: 'editor' });
+    render(<WorkspaceCatalog api={api} locale="en" links={{ editorHref: (p) => `/edit/${p.id}`, viewerHref: () => null }} />);
+    const table = await screen.findByRole('table');
+    expect(within(table).getByRole('columnheader', { name: 'Draft' })).toBeTruthy();
+    expect(within(table).getByText('Unpublished changes')).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Edit: Revenue' }).getAttribute('href')).toBe('/edit/p1');
+    expect(screen.queryByRole('button', { name: 'Share: Revenue' })).toBeNull();
+  });
+
+  it('renders the empty state and recovers from a network error with retry', async () => {
+    const empty = fakeService({ workspaces: 0 });
+    render(<WorkspaceCatalog api={empty.api} locale="en" />);
+    await expect(screen.findByText(/not a member of a workspace yet/)).resolves.toBeTruthy();
+    cleanup();
+    const flaky = fakeService({ failFirst: 'GET /api/workspaces' });
+    render(<WorkspaceCatalog api={flaky.api} locale="es" />);
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('No se pudo conectar con el servicio');
+    fireEvent.click(within(alert).getByRole('button', { name: 'Reintentar' }));
+    await expect(screen.findByRole('table')).resolves.toBeTruthy();
+    expect(screen.getByRole('columnheader', { name: 'Tu acceso' })).toBeTruthy();
+  });
+
+  it('reuses the idempotency key when retrying a failed project creation', async () => {
+    const { api, calls } = fakeService({ failFirst: 'POST /api/workspaces/tenant_a/projects' });
+    render(<WorkspaceCatalog api={api} locale="en" />);
+    fireEvent.click(await screen.findByRole('button', { name: 'New project' }));
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Pipeline' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create project' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('Could not reach the service');
+    fireEvent.click(screen.getByRole('button', { name: 'Create project' }));
+    await expect(screen.findByText('Created “Pipeline”.')).resolves.toBeTruthy();
+    const posts = calls.filter((call) => call.method === 'POST');
+    expect(posts).toHaveLength(2);
+    expect(posts[0]?.headers['Idempotency-Key']).toBeTruthy();
+    expect(posts[1]?.headers['Idempotency-Key']).toBe(posts[0]?.headers['Idempotency-Key']);
+    expect(screen.getByRole('link', { name: 'Edit: Pipeline' }).getAttribute('href')).toBe('?mode=author&project=prj_new');
+  });
+});
+
+describe('access management', () => {
+  it('sends CAS-bound role changes, reloads on conflict and confirms removal', async () => {
+    const { api, calls } = fakeService();
+    render(<WorkspaceCatalog api={api} locale="en" />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Members' }));
+    expect(document.activeElement?.textContent).toBe('Workspace access');
+    const select = await screen.findByLabelText('Role for vera-sub');
+    fireEvent.change(select, { target: { value: 'editor' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('Someone changed this access');
+    await waitFor(() => expect(calls.filter((call) => call.path.includes('/members?'))).toHaveLength(2));
+    fireEvent.change(await screen.findByLabelText('Role for vera-sub'), { target: { value: 'editor' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await expect(screen.findByText('Updated vera-sub.')).resolves.toBeTruthy();
+    const roleCalls = calls.filter((call) => call.path.endsWith('/members/role'));
+    expect(roleCalls.at(-1)?.body).toEqual({ expected_role: 'viewer', principal_id: 'vera-sub', role: 'editor' });
+    const row = screen.getByRole('rowheader', { name: /vera-sub/ }).closest('tr') as HTMLElement;
+    fireEvent.click(within(row).getByRole('button', { name: 'Remove' }));
+    expect(calls.some((call) => call.path.endsWith('/remove'))).toBe(false);
+    fireEvent.click(within(row).getByRole('button', { name: 'Remove vera-sub? They lose access immediately.' }));
+    await expect(screen.findByText('Removed vera-sub.')).resolves.toBeTruthy();
+    expect(calls.find((call) => call.path.endsWith('/remove'))?.body).toEqual({ expected_role: 'editor', principal_id: 'vera-sub' });
+    expect(screen.queryByRole('rowheader', { name: /vera-sub/ })).toBeNull();
+  });
+
+  it('shows a created invitation link once, states it was not delivered, and revokes it', async () => {
+    const { api, calls } = fakeService();
+    render(<WorkspaceCatalog api={api} locale="en" />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Members' }));
+    await screen.findByText('No pending invitations.');
+    fireEvent.change(screen.getByLabelText('Role'), { target: { value: 'editor' } });
+    fireEvent.change(screen.getByLabelText('Note (optional)'), { target: { value: 'Contractor' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create invitation link' }));
+    const link = await screen.findByLabelText('Invitation link');
+    expect((link as HTMLInputElement).value).toBe(`https://app.example/#invite=${TOKEN}`);
+    expect(screen.getByText(/Email delivery is not set up, so nothing was sent/)).toBeTruthy();
+    expect(calls.at(-1)?.body).toEqual({ invitee_principal_id: null, label: 'Contractor', role: 'editor', ttl_hours: 72 });
+    fireEvent.click(screen.getByRole('button', { name: 'Revoke' }));
+    await expect(screen.findByText('Invitation revoked.')).resolves.toBeTruthy();
+    expect(screen.queryByLabelText('Invitation link')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(screen.queryByRole('heading', { name: 'Workspace access' })).toBeNull();
+  });
+});
+
+describe('invitation acceptance', () => {
+  it('erases the fragment token before any request and accepts once', async () => {
+    window.history.replaceState(null, '', `/app?mode=workspaces#invite=${TOKEN}`);
+    const { api, calls } = fakeService();
+    render(<InvitationAccept api={api} locale="en" continueHref="/app?mode=workspaces" />);
+    await waitFor(() => expect(window.location.hash).toBe(''));
+    expect(window.location.search).toBe('?mode=workspaces');
+    expect(calls).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button', { name: 'Accept invitation' }));
+    await expect(screen.findByText('You now have editor access to this workspace.')).resolves.toBeTruthy();
+    expect(calls[0]?.body).toEqual({ token: TOKEN });
+    expect(screen.getByRole('link', { name: 'Go to projects' })).toBeTruthy();
+  });
+
+  it('reports used invitations without offering a retry, and incomplete links up front', async () => {
+    const { api } = fakeService();
+    await api.acceptInvitation(TOKEN);
+    render(<InvitationAccept api={api} locale="en" readToken={() => TOKEN} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Accept invitation' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('already used or revoked');
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+    cleanup();
+    render(<InvitationAccept api={api} locale="es" readToken={() => null} />);
+    expect((await screen.findByRole('alert')).textContent).toContain('enlace de invitación está incompleto');
+  });
+
+  it('strips malformed tokens too and keeps unrelated fragment params', () => {
+    const replaceState = vi.fn();
+    const token = takeInviteToken({ hash: '#tab=2&invite=short', pathname: '/w', search: '' }, { replaceState, state: null });
+    expect(token).toBe('');
+    expect(replaceState).toHaveBeenCalledWith(null, '', '/w#tab=2');
+  });
+
+  it('requires a signed-in token before calling the service', async () => {
+    const fetchImpl = vi.fn();
+    const api = new WorkspaceApi({ apiBaseUrl: 'https://api.test', fetchImpl, getAccessToken: () => '  ' });
+    await expect(api.listWorkspaces()).rejects.toMatchObject({ code: 'SIGN_IN_REQUIRED' });
+    expect(fetchImpl).not.toHaveBeenCalled();
+    await act(async () => {});
+  });
+});

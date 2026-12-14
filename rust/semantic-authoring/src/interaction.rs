@@ -1,0 +1,469 @@
+use crate::authoring::OpKind;
+use crate::ir::{
+    any_or_null, enum_or, flag_or, id_of, identifier, keyed_object, number_or, numeric, object,
+    parsed_items, record, safe_properties, scalar_items, string_items, text_or,
+};
+use crate::presentation::{apply_identity, parse_kind};
+use crate::value::{Budget, EngineError, Keyed, check_keys, py_repr, py_str, string};
+use serde_json::Value;
+use std::collections::HashSet;
+
+pub const INTERACTION_SCHEMA_VERSION: &str = "1.1.0";
+
+const SELECTION_MODES: &[&str] = &["single", "multi", "range", "literal_list"];
+const FILTER_OPERATORS: &[&str] = &[
+    "equals",
+    "not_equals",
+    "in",
+    "not_in",
+    "greater_than",
+    "less_than",
+    "between",
+    "is_not_null",
+    "relative_date",
+    "contains",
+    "not_contains",
+    "starts_with",
+    "not_starts_with",
+    "ends_with",
+    "not_ends_with",
+    "top_n",
+];
+const FILTER_SCOPES: &[&str] = &["visual", "page", "workbook"];
+const CROSS_FILTER_BEHAVIORS: &[&str] = &["filter", "highlight", "none"];
+const TOOLTIP_KINDS: &[&str] = &["default", "custom_fields", "report_page"];
+const NAVIGATION_KINDS: &[&str] = &["page_nav", "url_nav", "back", "bookmark", "clear_filters"];
+
+const SELECTION_KEYS: &[&str] = &[
+    "selection_id",
+    "source_visual_id",
+    "target_field",
+    "mode",
+    "selected_values",
+    "is_cleared_on_deselect",
+];
+const FILTER_KEYS: &[&str] = &[
+    "filter_id",
+    "name",
+    "target_field",
+    "operator",
+    "values",
+    "scope",
+    "target_visual_ids",
+    "is_interactive_slicer",
+];
+const CROSS_FILTER_KEYS: &[&str] = &[
+    "rule_id",
+    "source_visual_id",
+    "target_visual_ids",
+    "behavior",
+    "bidirectional",
+];
+const DRILL_KEYS: &[&str] = &[
+    "drill_id",
+    "target_visual_id",
+    "hierarchy_levels",
+    "current_level_index",
+    "allow_drill_down",
+    "allow_drill_up",
+    "drill_through_page_id",
+];
+const TOOLTIP_KEYS: &[&str] = &[
+    "tooltip_id",
+    "source_visual_id",
+    "kind",
+    "fields",
+    "target_page_id",
+    "trigger",
+];
+const NAVIGATION_KEYS: &[&str] = &[
+    "action_id",
+    "trigger_source_id",
+    "kind",
+    "target_page_id",
+    "target_url",
+    "parameters",
+];
+const PAGE_KEYS: &[&str] = &[
+    "page_id",
+    "selections",
+    "filters",
+    "cross_filters",
+    "drills",
+    "tooltips",
+    "navigations",
+];
+const DOCUMENT_KEYS: &[&str] = &[
+    "schema_version",
+    "doc_id",
+    "global_filters",
+    "pages",
+    "metadata",
+];
+const OPERATION_KEYS: &[&str] = &["kind", "target", "name", "payload"];
+
+fn parse_selection(raw: &Value) -> Result<Value, String> {
+    let label = "selection contract";
+    let object = keyed_object(raw, SELECTION_KEYS, label)?;
+    Ok(record(vec![
+        ("selection_id", identifier(object, "selection_id", label)?),
+        (
+            "source_visual_id",
+            identifier(object, "source_visual_id", label)?,
+        ),
+        ("target_field", identifier(object, "target_field", label)?),
+        (
+            "mode",
+            enum_or(object, "mode", SELECTION_MODES, Some("single"), label)?,
+        ),
+        (
+            "selected_values",
+            scalar_items(object, "selected_values", label)?,
+        ),
+        (
+            "is_cleared_on_deselect",
+            flag_or(object, "is_cleared_on_deselect", true, label)?,
+        ),
+    ]))
+}
+
+pub fn parse_filter_condition(raw: &Value) -> Result<Value, String> {
+    let label = "filter condition";
+    let object = keyed_object(raw, FILTER_KEYS, label)?;
+    let operator = enum_or(object, "operator", FILTER_OPERATORS, None, label)?;
+    let values = scalar_items(object, "values", label)?;
+    if operator == "is_not_null" && values.as_array().is_none_or(|items| !items.is_empty()) {
+        return Err("is_not_null requires an empty values array".into());
+    }
+    if operator == "relative_date" {
+        let Some(
+            [
+                Value::String(direction),
+                count,
+                Value::String(unit),
+                Value::Bool(today),
+            ],
+        ) = values.as_array().map(Vec::as_slice)
+        else {
+            return Err("invalid relative_date values".into());
+        };
+        let count = count.as_i64().ok_or("invalid relative_date count")?;
+        dataviz_relative_date::parse(direction, count, unit, *today)?;
+    }
+    Ok(record(vec![
+        ("filter_id", identifier(object, "filter_id", label)?),
+        ("name", text_or(object, "name", "", label)?),
+        ("target_field", identifier(object, "target_field", label)?),
+        ("operator", operator),
+        ("values", values),
+        (
+            "scope",
+            enum_or(object, "scope", FILTER_SCOPES, Some("page"), label)?,
+        ),
+        (
+            "target_visual_ids",
+            string_items(object, "target_visual_ids", label)?,
+        ),
+        (
+            "is_interactive_slicer",
+            flag_or(object, "is_interactive_slicer", false, label)?,
+        ),
+    ]))
+}
+
+fn parse_cross_filter(raw: &Value) -> Result<Value, String> {
+    let label = "cross filter rule";
+    let object = keyed_object(raw, CROSS_FILTER_KEYS, label)?;
+    Ok(record(vec![
+        ("rule_id", identifier(object, "rule_id", label)?),
+        (
+            "source_visual_id",
+            identifier(object, "source_visual_id", label)?,
+        ),
+        (
+            "target_visual_ids",
+            string_items(object, "target_visual_ids", label)?,
+        ),
+        (
+            "behavior",
+            enum_or(
+                object,
+                "behavior",
+                CROSS_FILTER_BEHAVIORS,
+                Some("filter"),
+                label,
+            )?,
+        ),
+        (
+            "bidirectional",
+            flag_or(object, "bidirectional", false, label)?,
+        ),
+    ]))
+}
+
+fn parse_drill(raw: &Value) -> Result<Value, String> {
+    let label = "drill spec";
+    let object = keyed_object(raw, DRILL_KEYS, label)?;
+    let level = number_or(object, "current_level_index", Value::from(0), label)?;
+    if numeric(&level) < 0.0 || numeric(&level).is_nan() {
+        return Err("drill spec current_level_index must be non-negative".to_owned());
+    }
+    Ok(record(vec![
+        ("drill_id", identifier(object, "drill_id", label)?),
+        (
+            "target_visual_id",
+            identifier(object, "target_visual_id", label)?,
+        ),
+        (
+            "hierarchy_levels",
+            string_items(object, "hierarchy_levels", label)?,
+        ),
+        ("current_level_index", level),
+        (
+            "allow_drill_down",
+            flag_or(object, "allow_drill_down", true, label)?,
+        ),
+        (
+            "allow_drill_up",
+            flag_or(object, "allow_drill_up", true, label)?,
+        ),
+        (
+            "drill_through_page_id",
+            any_or_null(object, "drill_through_page_id"),
+        ),
+    ]))
+}
+
+fn parse_tooltip(raw: &Value) -> Result<Value, String> {
+    let label = "tooltip spec";
+    let object = keyed_object(raw, TOOLTIP_KEYS, label)?;
+    Ok(record(vec![
+        ("tooltip_id", identifier(object, "tooltip_id", label)?),
+        (
+            "source_visual_id",
+            identifier(object, "source_visual_id", label)?,
+        ),
+        (
+            "kind",
+            enum_or(object, "kind", TOOLTIP_KINDS, Some("default"), label)?,
+        ),
+        ("fields", string_items(object, "fields", label)?),
+        ("target_page_id", any_or_null(object, "target_page_id")),
+        ("trigger", text_or(object, "trigger", "HOVER", label)?),
+    ]))
+}
+
+fn parse_navigation(raw: &Value) -> Result<Value, String> {
+    let label = "navigation action";
+    let object = keyed_object(raw, NAVIGATION_KEYS, label)?;
+    Ok(record(vec![
+        ("action_id", identifier(object, "action_id", label)?),
+        (
+            "trigger_source_id",
+            identifier(object, "trigger_source_id", label)?,
+        ),
+        (
+            "kind",
+            enum_or(object, "kind", NAVIGATION_KINDS, None, label)?,
+        ),
+        ("target_page_id", any_or_null(object, "target_page_id")),
+        ("target_url", any_or_null(object, "target_url")),
+        (
+            "parameters",
+            safe_properties(object, "parameters", "navigation parameters")?,
+        ),
+    ]))
+}
+
+pub fn parse_page_interactions(raw: &Value) -> Result<Value, String> {
+    let label = "page interaction";
+    let object = keyed_object(raw, PAGE_KEYS, label)?;
+    Ok(record(vec![
+        ("page_id", identifier(object, "page_id", label)?),
+        (
+            "selections",
+            parsed_items(object, "selections", label, parse_selection)?,
+        ),
+        (
+            "filters",
+            parsed_items(object, "filters", label, parse_filter_condition)?,
+        ),
+        (
+            "cross_filters",
+            parsed_items(object, "cross_filters", label, parse_cross_filter)?,
+        ),
+        (
+            "drills",
+            parsed_items(object, "drills", label, parse_drill)?,
+        ),
+        (
+            "tooltips",
+            parsed_items(object, "tooltips", label, parse_tooltip)?,
+        ),
+        (
+            "navigations",
+            parsed_items(object, "navigations", label, parse_navigation)?,
+        ),
+    ]))
+}
+
+pub fn parse_interaction(raw: &Value) -> Result<Value, String> {
+    let label = "interaction IR";
+    let object = keyed_object(raw, DOCUMENT_KEYS, label)?;
+    let received = object.get("schema_version").unwrap_or(&Value::Null);
+    if received.as_str() != Some(INTERACTION_SCHEMA_VERSION) {
+        return Err(format!(
+            "Incompatible schema_version: expected {}, got {}",
+            py_str(INTERACTION_SCHEMA_VERSION),
+            py_repr(received)
+        ));
+    }
+    Ok(record(vec![
+        ("schema_version", string(INTERACTION_SCHEMA_VERSION)),
+        ("doc_id", text_or(object, "doc_id", "", label)?),
+        (
+            "global_filters",
+            parsed_items(object, "global_filters", label, parse_filter_condition)?,
+        ),
+        (
+            "pages",
+            parsed_items(object, "pages", label, parse_page_interactions)?,
+        ),
+        (
+            "metadata",
+            safe_properties(object, "metadata", "interaction metadata")?,
+        ),
+    ]))
+}
+
+pub fn validate_interaction(document: &Value) -> Result<(), String> {
+    let mut page_ids = HashSet::new();
+    for page in document["pages"].as_array().into_iter().flatten() {
+        let page_id = id_of(page, "page_id");
+        if !page_ids.insert(page_id) {
+            return Err(format!("Duplicate page_id detected: {}", py_str(page_id)));
+        }
+    }
+    let mut filter_ids = HashSet::new();
+    for filter in document["global_filters"].as_array().into_iter().flatten() {
+        let filter_id = id_of(filter, "filter_id");
+        if !filter_ids.insert(filter_id) {
+            return Err(format!(
+                "Duplicate global filter_id detected: {}",
+                py_str(filter_id)
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InteractionTarget {
+    Page,
+    GlobalFilter,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InteractionOperation {
+    pub kind: OpKind,
+    pub target: InteractionTarget,
+    pub name: String,
+    pub payload: Option<Value>,
+}
+
+impl InteractionOperation {
+    pub fn parse(raw: &Value) -> Result<Self, String> {
+        let object = object(raw, "interaction operation")?;
+        check_keys(object, OPERATION_KEYS, "interaction operation")?;
+        let (Some(Value::String(kind)), Some(Value::String(target)), Some(Value::String(name))) =
+            (object.get("kind"), object.get("target"), object.get("name"))
+        else {
+            return Err("interaction operation kind, target and name must be strings".to_owned());
+        };
+        let kind = parse_kind(kind, "interaction")?;
+        let target = match target.as_str() {
+            "page" => InteractionTarget::Page,
+            "global_filter" => InteractionTarget::GlobalFilter,
+            other => {
+                return Err(format!(
+                    "interaction op target not allowed: {}",
+                    py_str(other)
+                ));
+            }
+        };
+        if name.is_empty() {
+            return Err("interaction op name must be a non-empty string".to_owned());
+        }
+        let raw_payload = object.get("payload").unwrap_or(&Value::Null);
+        let payload = match kind {
+            OpKind::Remove if raw_payload.is_null() => None,
+            OpKind::Remove => {
+                return Err("remove interaction ops must not carry payload".to_owned());
+            }
+            _ => {
+                let (parsed, key) = match target {
+                    InteractionTarget::Page => (parse_page_interactions(raw_payload)?, "page_id"),
+                    InteractionTarget::GlobalFilter => {
+                        (parse_filter_condition(raw_payload)?, "filter_id")
+                    }
+                };
+                if id_of(&parsed, key) != name {
+                    return Err(format!(
+                        "payload id {} must equal interaction op name {}",
+                        py_str(id_of(&parsed, key)),
+                        py_str(name)
+                    ));
+                }
+                Some(parsed)
+            }
+        };
+        Ok(Self {
+            kind,
+            target,
+            name: name.clone(),
+            payload,
+        })
+    }
+}
+
+pub fn materialize_interactions(
+    document: &Value,
+    operations: &[InteractionOperation],
+    budget: &Budget,
+) -> Result<Value, EngineError> {
+    if operations.len() > budget.max_operations {
+        return Err(EngineError::bounds(
+            "operations",
+            "request exceeds the operation budget",
+        ));
+    }
+    let invariant = |message| EngineError::rejected("interaction_invariant", message);
+    validate_interaction(document).map_err(invariant)?;
+    let section = |key: &str| document[key].as_array().map_or(&[][..], Vec::as_slice);
+    let mut pages = Keyed::new(section("pages"), "page_id");
+    let mut filters = Keyed::new(section("global_filters"), "filter_id");
+    for operation in operations {
+        let payload = operation.payload.as_ref();
+        match operation.target {
+            InteractionTarget::Page => apply_identity(
+                &mut pages,
+                operation.kind,
+                &operation.name,
+                payload,
+                &|name| format!("interaction page {}", py_str(name)),
+            )?,
+            InteractionTarget::GlobalFilter => apply_identity(
+                &mut filters,
+                operation.kind,
+                &operation.name,
+                payload,
+                &|name| format!("global filter {}", py_str(name)),
+            )?,
+        }
+    }
+    let mut result = document.clone();
+    result["global_filters"] = Value::Array(filters.into_items());
+    result["pages"] = Value::Array(pages.into_items());
+    validate_interaction(&result).map_err(invariant)?;
+    Ok(result)
+}

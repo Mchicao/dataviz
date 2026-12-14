@@ -1,0 +1,14 @@
+use std::io::{self, Read, Write};
+
+fn main() {
+    let mut input = Vec::new();
+    let result = io::stdin()
+        .take(dataviz_ast_render_plan::MAX_BYTES as u64 + 1)
+        .read_to_end(&mut input);
+    let output = if result.is_ok() {
+        dataviz_ast_render_plan::execute_bytes(&input)
+    } else {
+        dataviz_ast_render_plan::error_bytes()
+    };
+    let _ = io::stdout().lock().write_all(&output);
+}

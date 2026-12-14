@@ -1,0 +1,465 @@
+import type { INavigator } from 'oidc-client-ts';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { parseAuthBootstrap } from '../src/auth/config';
+import type { OidcAuthConfig } from '../src/auth/config';
+import { createAuthController, workspaceIdentity } from '../src/auth/controller';
+import type { AuthController, AuthSessionEvent } from '../src/auth/controller';
+import { AuthenticationRequiredError } from '../src/auth/authorizedFetch';
+import { AuthorizationOriginError } from '../src/auth/errors';
+
+const APP = 'https://app.example.test';
+const AUTHORITY = 'https://id.example.test/oidc';
+const API = 'https://api.example.test';
+const RESOURCE = 'https://api.example.test/dataviz';
+const TOKEN_ENDPOINT = 'https://id.example.test/oidc/token';
+const REVOKE_ENDPOINT = 'https://id.example.test/oidc/token/revocation';
+const END_SESSION = 'https://id.example.test/oidc/session/end';
+
+class RecordingStorage implements Storage {
+  readonly data = new Map<string, string>();
+  readonly written: string[] = [];
+  get length() { return this.data.size; }
+  clear() { this.data.clear(); }
+  getItem(key: string) { return this.data.get(key) ?? null; }
+  key(index: number) { return [...this.data.keys()][index] ?? null; }
+  removeItem(key: string) { this.data.delete(key); }
+  setItem(key: string, value: string) { this.written.push(`${key}=${value}`); this.data.set(key, value); }
+}
+
+const base64url = (bytes: Uint8Array) => btoa(String.fromCodePoint(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replace(/[=]+$/, '');
+const b64url = (value: unknown) => base64url(new TextEncoder().encode(JSON.stringify(value)));
+const s256 = async (verifier: string) => base64url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))));
+const randomUUID = () => crypto.randomUUID();
+const jwt = (claims: Record<string, unknown>) => `${b64url({ alg: 'RS256', typ: 'JWT', kid: 'k1' })}.${b64url(claims)}.c2lnbmF0dXJl`;
+const opaque = () => `${randomUUID()}${randomUUID()}`.replaceAll('-', '');
+
+interface ApiCall { url: string; authorization: string | null }
+interface ProviderOptions {
+  metadata?: Record<string, unknown>;
+  idClaims?: (base: Record<string, unknown>) => Record<string, unknown>;
+  expiresIn?: number;
+  refreshStatus?: number;
+  revokeStatus?: number;
+  apiStatus?: number | (() => Promise<number>);
+}
+
+function createProvider(options: ProviderOptions = {}) {
+  const subject = randomUUID();
+  const email = `${randomUUID().slice(0, 8)}@example.test`;
+  const issued = { access: [] as string[], refresh: [] as string[], id: [] as string[] };
+  const tokenBodies: URLSearchParams[] = [];
+  const revokeBodies: URLSearchParams[] = [];
+  const apiCalls: ApiCall[] = [];
+  const codes = new Map<string, { challenge: string; nonce: string | null }>();
+
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+  const tokenResponse = (nonce: string | null) => {
+    const access = opaque();
+    const refresh = opaque();
+    issued.access.push(access);
+    issued.refresh.push(refresh);
+    const now = Math.floor(Date.now() / 1000);
+    const base: Record<string, unknown> = { iss: AUTHORITY, sub: subject, aud: 'dataviz-spa', exp: now + 300, iat: now, email, email_verified: false, name: `User ${subject.slice(0, 4)}` };
+    if (nonce) {base.nonce = nonce;}
+    const idToken = jwt(options.idClaims ? options.idClaims(base) : base);
+    issued.id.push(idToken);
+    return {
+      access_token: access, refresh_token: refresh, token_type: 'Bearer', expires_in: options.expiresIn ?? 3600,
+      scope: 'openid profile email offline_access', id_token: idToken,
+    };
+  };
+
+  const transport = vi.fn(async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const request = new Request(input, init);
+    const url = new URL(request.url);
+    if (url.href === `${AUTHORITY}/.well-known/openid-configuration`) {
+      return json({
+        issuer: AUTHORITY, authorization_endpoint: `${AUTHORITY}/auth`, token_endpoint: TOKEN_ENDPOINT,
+        end_session_endpoint: END_SESSION, revocation_endpoint: REVOKE_ENDPOINT, jwks_uri: `${AUTHORITY}/jwks`,
+        ...options.metadata,
+      });
+    }
+    if (url.href === TOKEN_ENDPOINT) {
+      const body = new URLSearchParams(await request.text());
+      tokenBodies.push(body);
+      if (body.get('grant_type') === 'authorization_code') {
+        const entry = codes.get(body.get('code') ?? '');
+        codes.delete(body.get('code') ?? '');
+        const verifier = body.get('code_verifier') ?? '';
+        if (!entry || await s256(verifier) !== entry.challenge) {return json({ error: 'invalid_grant' }, 400);}
+        return json(tokenResponse(entry.nonce));
+      }
+      if (body.get('grant_type') === 'refresh_token') {
+        if (options.refreshStatus && options.refreshStatus !== 200) {return json({ error: 'invalid_grant' }, options.refreshStatus);}
+        if (!issued.refresh.includes(body.get('refresh_token') ?? '')) {return json({ error: 'invalid_grant' }, 400);}
+        const response = tokenResponse(null);
+        return json({ ...response, id_token: undefined, expires_in: 3600 });
+      }
+      return json({ error: 'unsupported_grant_type' }, 400);
+    }
+    if (url.href === REVOKE_ENDPOINT) {
+      revokeBodies.push(new URLSearchParams(await request.text()));
+      return new Response(null, { status: options.revokeStatus ?? 200 });
+    }
+    if (url.origin === API || url.origin === APP) {
+      apiCalls.push({ url: url.href, authorization: request.headers.get('authorization') });
+      const status = typeof options.apiStatus === 'function' ? await options.apiStatus() : options.apiStatus;
+      return json({ ok: true }, status ?? 200);
+    }
+    throw new TypeError(`Unexpected host ${url.origin}`);
+  });
+
+  const approve = (authorizeUrl: string) => {
+    const url = new URL(authorizeUrl);
+    const code = opaque();
+    codes.set(code, { challenge: url.searchParams.get('code_challenge') ?? '', nonce: url.searchParams.get('nonce') });
+    return `${APP}/auth/callback?code=${code}&state=${url.searchParams.get('state')}`;
+  };
+
+  return { subject, email, issued, tokenBodies, revokeBodies, apiCalls, transport, approve };
+}
+
+function captureNavigator() {
+  const urls: string[] = [];
+  const navigator: INavigator = {
+    prepare: async () => ({ navigate: async ({ url }) => { urls.push(url); return { url }; }, close: () => {} }),
+    callback: async () => {},
+  };
+  return { navigator, urls };
+}
+
+function oidcConfig(overrides: Record<string, unknown> = {}): OidcAuthConfig {
+  const config = parseAuthBootstrap({
+    mode: 'oidc', authority: AUTHORITY, clientId: 'dataviz-spa', resource: RESOURCE,
+    apiOrigins: [APP, API], ...overrides,
+  }, APP);
+  if (config.kind !== 'oidc') {throw new Error(`invalid test config: ${JSON.stringify(config)}`);}
+  return config;
+}
+
+let controllers: AuthController[] = [];
+let consoleText: string[] = [];
+
+function setup(providerOptions: ProviderOptions = {}, configOverrides: Record<string, unknown> = {}) {
+  const provider = createProvider(providerOptions);
+  vi.stubGlobal('fetch', provider.transport);
+  const storage = new RecordingStorage();
+  const nav = captureNavigator();
+  const controller = createAuthController(oidcConfig(configOverrides), { stateStorage: storage, redirectNavigator: nav.navigator });
+  controllers.push(controller);
+  const events: AuthSessionEvent[] = [];
+  controller.onSessionChange((event) => events.push(event));
+  return { provider, storage, nav, controller, events };
+}
+
+async function signedIn(providerOptions: ProviderOptions = {}, returnPath = '/app/workspaces?tab=recent') {
+  const ctx = setup(providerOptions);
+  await ctx.controller.signIn(returnPath);
+  const callback = ctx.provider.approve(ctx.nav.urls[0]);
+  const result = await ctx.controller.completeSignIn(callback);
+  return { ...ctx, callback, result };
+}
+
+function expectNoTokenLeak(ctx: { provider: ReturnType<typeof createProvider>; storage: RecordingStorage; nav: { urls: string[] } }) {
+  const secrets = [...ctx.provider.issued.access, ...ctx.provider.issued.refresh];
+  const surfaces = [...ctx.storage.written, ...ctx.nav.urls, ...consoleText, JSON.stringify(globalThis.localStorage ?? null)];
+  for (const secret of secrets) {
+    for (const surface of surfaces) {expect(surface).not.toContain(secret);}
+  }
+}
+
+const recordConsole = (...args: unknown[]) => { consoleText.push(args.map(String).join(' ')); };
+
+beforeEach(() => {
+  consoleText = [];
+  for (const method of ['log', 'info', 'warn', 'error', 'debug'] as const) {
+    vi.spyOn(console, method).mockImplementation(recordConsole);
+  }
+});
+
+afterEach(() => {
+  for (const controller of controllers) {controller.dispose();}
+  controllers = [];
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe('authorization code + PKCE sign-in', () => {
+  it('starts only on request and sends a public-client PKCE request with resource and nonce', async () => {
+    const { controller, nav, storage } = setup();
+    expect(controller.getSnapshot().status).toBe('signed-out');
+    expect(nav.urls).toHaveLength(0);
+    await controller.signIn('/app');
+    expect(nav.urls).toHaveLength(1);
+    const authorize = new URL(nav.urls[0]);
+    expect(authorize.origin + authorize.pathname).toBe(`${AUTHORITY}/auth`);
+    expect(authorize.searchParams.get('response_type')).toBe('code');
+    expect(authorize.searchParams.get('code_challenge_method')).toBe('S256');
+    expect(authorize.searchParams.get('code_challenge')).toMatch(/^[\w-]{43}$/);
+    expect(authorize.searchParams.get('nonce')).toMatch(/^[\da-f]{64}$/);
+    expect(authorize.searchParams.get('resource')).toBe(RESOURCE);
+    expect(authorize.searchParams.get('redirect_uri')).toBe(`${APP}/auth/callback`);
+    expect(authorize.searchParams.has('client_secret')).toBe(false);
+    expect([...storage.data.keys()].every((key) => key.startsWith('dataviz.oidc.'))).toBe(true);
+    expect(storage.data.size).toBe(1);
+  });
+
+  it('exchanges the code with the verifier and resource, keeps tokens in memory, and exposes provider identity only', async () => {
+    const ctx = await signedIn();
+    expect(ctx.result).toEqual({ ok: true, returnPath: '/app/workspaces?tab=recent' });
+    const exchange = ctx.provider.tokenBodies.find((body) => body.get('grant_type') === 'authorization_code');
+    expect(exchange?.get('code_verifier')).toMatch(/^[\w-]{43,128}$/);
+    expect(exchange?.get('resource')).toBe(RESOURCE);
+    expect(exchange?.has('client_secret')).toBe(false);
+
+    const snapshot = ctx.controller.getSnapshot();
+    expect(snapshot.status).toBe('authenticated');
+    const identity = workspaceIdentity(snapshot);
+    expect(identity).toMatchObject({ kind: 'oidc', subject: ctx.provider.subject, issuer: AUTHORITY, email: ctx.provider.email, emailVerifiedClaim: false });
+    expect(identity).not.toHaveProperty('tenantId');
+    expect(identity).not.toHaveProperty('roles');
+    expect(ctx.events).toEqual([{ type: 'signed-in', epoch: snapshot.epoch }]);
+    await expect(ctx.controller.getAccessToken()).resolves.toBe(ctx.provider.issued.access[0]);
+    expect(ctx.storage.data.size).toBe(0);
+    expectNoTokenLeak(ctx);
+  });
+
+  it('deduplicates a concurrent StrictMode callback and rejects a later replay without ending the session', async () => {
+    const ctx = setup();
+    await ctx.controller.signIn('/app');
+    const callback = ctx.provider.approve(ctx.nav.urls[0]);
+    const [first, second] = await Promise.all([ctx.controller.completeSignIn(callback), ctx.controller.completeSignIn(callback)]);
+    expect(first).toEqual(second);
+    expect(first.ok).toBe(true);
+    expect(ctx.provider.tokenBodies.filter((body) => body.get('grant_type') === 'authorization_code')).toHaveLength(1);
+
+    const replay = await ctx.controller.completeSignIn(callback);
+    expect(replay).toEqual({ ok: false, code: 'state_mismatch' });
+    expect(ctx.controller.getSnapshot().status).toBe('authenticated');
+    expect(ctx.provider.tokenBodies.filter((body) => body.get('grant_type') === 'authorization_code')).toHaveLength(1);
+  });
+
+  it('rejects a forged state without contacting the token endpoint', async () => {
+    const ctx = setup();
+    await ctx.controller.signIn('/app');
+    const result = await ctx.controller.completeSignIn(`${APP}/auth/callback?code=${opaque()}&state=${opaque()}`);
+    expect(result).toEqual({ ok: false, code: 'state_mismatch' });
+    expect(ctx.controller.getSnapshot()).toMatchObject({ status: 'error', code: 'state_mismatch' });
+    expect(ctx.provider.tokenBodies).toHaveLength(0);
+  });
+
+  it('rejects callbacks on another origin or path before touching state', async () => {
+    const ctx = setup();
+    await ctx.controller.signIn('/app');
+    const legit = new URL(ctx.provider.approve(ctx.nav.urls[0]));
+    for (const forged of [`https://evil.example${legit.pathname}${legit.search}`, `${APP}/app${legit.search}`, `${APP}/auth/callback?state=x`]) {
+      await expect(ctx.controller.completeSignIn(forged)).resolves.toEqual({ ok: false, code: 'invalid_callback' });
+    }
+    expect(ctx.storage.data.size).toBe(1);
+    expect(ctx.provider.tokenBodies).toHaveLength(0);
+  });
+
+  it('maps provider cancellation without rendering provider text', async () => {
+    const ctx = setup();
+    await ctx.controller.signIn('/app');
+    const state = new URL(ctx.nav.urls[0]).searchParams.get('state');
+    const result = await ctx.controller.completeSignIn(`${APP}/auth/callback?error=access_denied&error_description=%3Cscript%3E&state=${state}`);
+    expect(result).toEqual({ ok: false, code: 'cancelled' });
+    expect(ctx.storage.data.size).toBe(0);
+  });
+
+  it.each([
+    ['nonce_mismatch', (base: Record<string, unknown>) => ({ ...base, nonce: opaque() })],
+    ['issuer_mismatch', (base: Record<string, unknown>) => ({ ...base, iss: 'https://evil.example/oidc' })],
+    ['audience_mismatch', (base: Record<string, unknown>) => ({ ...base, aud: 'other-client' })],
+    ['audience_mismatch', (base: Record<string, unknown>) => ({ ...base, aud: ['dataviz-spa', 'other'], azp: 'other' })],
+    ['token_expired', (base: Record<string, unknown>) => ({ ...base, exp: Math.floor(Date.now() / 1000) - 120 })],
+  ] as const)('rejects ID token with %s and keeps no session', async (code, idClaims) => {
+    const ctx = await signedIn({ idClaims });
+    expect(ctx.result).toEqual({ ok: false, code });
+    expect(ctx.controller.getSnapshot()).toMatchObject({ status: 'error', code });
+    await expect(ctx.controller.getAccessToken()).resolves.toBeUndefined();
+    expect(ctx.events).toEqual([]);
+  });
+
+  it.each([
+    ['issuer', { issuer: 'https://evil.example/oidc' }],
+    ['token endpoint', { token_endpoint: 'https://evil.example/token' }],
+    ['insecure authorization endpoint', { authorization_endpoint: 'http://id.example.test/oidc/auth' }],
+  ])('refuses to redirect when discovery %s does not match the configured provider', async (_label, metadata) => {
+    const ctx = setup({ metadata });
+    await ctx.controller.signIn('/app');
+    expect(ctx.nav.urls).toHaveLength(0);
+    expect(ctx.controller.getSnapshot()).toMatchObject({ status: 'error', code: 'provider_metadata_invalid' });
+  });
+
+  it('falls back to the default path when the round-tripped return path is malicious', async () => {
+    const ctx = await signedIn({}, '//evil.example/app');
+    expect(ctx.result).toEqual({ ok: true, returnPath: '/app' });
+  });
+});
+
+describe('token lifetime', () => {
+  it('refreshes an expiring token once for concurrent callers and sends the resource', async () => {
+    const ctx = await signedIn({ expiresIn: 5 });
+    const [first, second] = await Promise.all([ctx.controller.getAccessToken(), ctx.controller.getAccessToken()]);
+    expect(first).toBe(ctx.provider.issued.access[1]);
+    expect(second).toBe(first);
+    const refreshes = ctx.provider.tokenBodies.filter((body) => body.get('grant_type') === 'refresh_token');
+    expect(refreshes).toHaveLength(1);
+    expect(refreshes[0].get('refresh_token')).toBe(ctx.provider.issued.refresh[0]);
+    expect(refreshes[0].get('resource')).toBe(RESOURCE);
+    expect(refreshes[0].has('client_secret')).toBe(false);
+    expect(ctx.controller.getSnapshot().status).toBe('authenticated');
+    expectNoTokenLeak(ctx);
+  });
+
+  it('ends the session and notifies cache owners when refresh is rejected', async () => {
+    const ctx = await signedIn({ expiresIn: 5, refreshStatus: 400 });
+    await expect(ctx.controller.getAccessToken()).resolves.toBeUndefined();
+    expect(ctx.controller.getSnapshot()).toMatchObject({ status: 'signed-out', reason: 'expired' });
+    expect(ctx.events.at(-1)).toMatchObject({ type: 'signed-out', reason: 'expired' });
+    await expect(ctx.controller.fetch('/api/workspaces')).rejects.toBeInstanceOf(AuthenticationRequiredError);
+    expect(ctx.provider.apiCalls).toHaveLength(0);
+  });
+});
+
+describe('authorized fetch', () => {
+  it('attaches the bearer only to allowlisted origins and replaces caller credentials', async () => {
+    const ctx = await signedIn();
+    const token = ctx.provider.issued.access[0];
+    await ctx.controller.fetch('/api/workspaces', { headers: { Authorization: 'Bearer attacker' } });
+    await ctx.controller.fetch(new Request(`${API}/v1/projects`, { headers: { authorization: 'Basic x' } }));
+    expect(ctx.provider.apiCalls).toEqual([
+      { url: `${APP}/api/workspaces`, authorization: `Bearer ${token}` },
+      { url: `${API}/v1/projects`, authorization: `Bearer ${token}` },
+    ]);
+
+    const foreign = [
+      'https://evil.example/api', '//evil.example/api', String.raw`/\evil.example/api`, 'https://app.example.test.evil.example/api',
+      'https://app.example.test@evil.example/api', 'http://app.example.test/api', 'https://app.example.test:8443/api',
+      'data:text/plain,hi', 'blob:https://app.example.test/1', 'javascript:alert(1)',
+    ];
+    for (const target of foreign) {
+      await expect(ctx.controller.fetch(target)).rejects.toBeInstanceOf(AuthorizationOriginError);
+    }
+    await expect(ctx.controller.fetch(new Request('https://evil.example/api'))).rejects.toBeInstanceOf(AuthorizationOriginError);
+    expect(ctx.provider.apiCalls).toHaveLength(2);
+    expect(ctx.provider.transport.mock.calls.filter(([input]) => String(input instanceof Request ? input.url : input).includes('evil'))).toHaveLength(0);
+  });
+
+  it('refuses redirects so the bearer cannot follow a 3xx', async () => {
+    const ctx = await signedIn();
+    await ctx.controller.fetch('/api/workspaces', { redirect: 'follow' });
+    await ctx.controller.fetch(new Request(`${API}/v1/projects`, { redirect: 'follow' }));
+    const forwarded = ctx.provider.transport.mock.calls.slice(-2).map(([input]) => (input as Request).redirect);
+    expect(forwarded).toEqual(['error', 'error']);
+  });
+
+  it('keeps the session on 403 and ends it on 401', async () => {
+    const forbidden = await signedIn({ apiStatus: 403 });
+    expect((await forbidden.controller.fetch('/api/workspaces')).status).toBe(403);
+    expect(forbidden.controller.getSnapshot().status).toBe('authenticated');
+
+    const unauthorized = await signedIn({ apiStatus: 401 });
+    expect((await unauthorized.controller.fetch('/api/workspaces')).status).toBe(401);
+    await vi.waitFor(() => expect(unauthorized.controller.getSnapshot()).toMatchObject({ status: 'signed-out', reason: 'rejected' }));
+    expect(unauthorized.events.at(-1)).toMatchObject({ type: 'signed-out', reason: 'rejected' });
+    await expect(unauthorized.controller.getAccessToken()).resolves.toBeUndefined();
+  });
+});
+
+describe('sign-out', () => {
+  it('notifies and clears before navigating, revokes best-effort, and never puts tokens in the logout URL', async () => {
+    const ctx = await signedIn({ revokeStatus: 503 });
+    const order: string[] = [];
+    ctx.controller.onSessionChange((event) => order.push(`event:${event.type}`));
+    const navigate = ctx.nav.urls.length;
+    await ctx.controller.signOut();
+    order.push(`navigated:${ctx.nav.urls.length - navigate}`);
+    expect(order).toEqual(['event:signed-out', 'navigated:1']);
+    expect(ctx.controller.getSnapshot()).toMatchObject({ status: 'signed-out', reason: 'user' });
+    expect(ctx.provider.revokeBodies[0]?.get('token')).toBe(ctx.provider.issued.refresh[0]);
+    const logout = new URL(ctx.nav.urls.at(-1) ?? '');
+    expect(logout.origin + logout.pathname).toBe(END_SESSION);
+    expect(logout.searchParams.get('post_logout_redirect_uri')).toBe(`${APP}/`);
+    expect(logout.searchParams.get('id_token_hint')).toBe(ctx.provider.issued.id[0]);
+    await expect(ctx.controller.getAccessToken()).resolves.toBeUndefined();
+    expectNoTokenLeak(ctx);
+  });
+});
+
+describe('session races', () => {
+  it('signs out once for a double click and sends no bearer after the click', async () => {
+    const ctx = await signedIn();
+    const navigated = ctx.nav.urls.length;
+    const pending = ctx.controller.fetch('/api/workspaces');
+    await Promise.all([ctx.controller.signOut(), ctx.controller.signOut()]);
+    await expect(pending).rejects.toBeInstanceOf(AuthenticationRequiredError);
+    expect(ctx.provider.apiCalls).toHaveLength(0);
+    expect(ctx.provider.revokeBodies).toHaveLength(1);
+    expect(ctx.nav.urls.length - navigated).toBe(1);
+    expect(ctx.events.filter((event) => event.type === 'signed-out')).toHaveLength(1);
+  });
+
+  it('ignores a late 401 from a previous session instead of ending the current one', async () => {
+    let release: (status: number) => void = () => {};
+    let held = true;
+    const ctx = await signedIn({ apiStatus: () => held ? new Promise<number>((resolve) => { release = resolve; }) : Promise.resolve(200) });
+    const stale = ctx.controller.fetch('/api/workspaces');
+    await vi.waitFor(() => expect(ctx.provider.apiCalls).toHaveLength(1));
+    held = false;
+    await ctx.controller.signOut();
+    await ctx.controller.signIn('/app');
+    const result = await ctx.controller.completeSignIn(ctx.provider.approve(ctx.nav.urls.at(-1) ?? ''));
+    expect(result.ok).toBe(true);
+    const current = ctx.controller.getSnapshot().epoch;
+    release(401);
+    expect((await stale).status).toBe(401);
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+    expect(ctx.controller.getSnapshot()).toMatchObject({ status: 'authenticated', epoch: current });
+  });
+
+  it('announces a replaced session before the new subject is visible', async () => {
+    let calls = 0;
+    const ctx = await signedIn({ idClaims: (base) => (calls++ === 0 ? base : { ...base, sub: crypto.randomUUID() }) });
+    const other = createAuthController(oidcConfig(), { stateStorage: ctx.storage, redirectNavigator: ctx.nav.navigator });
+    controllers.push(other);
+    await other.signIn('/app');
+    const before = ctx.controller.getSnapshot().epoch;
+    const seen: string[] = [];
+    ctx.controller.onSessionChange((event) => seen.push(`${event.type}:${event.type === 'signed-out' ? event.reason : ''}:${ctx.controller.getSnapshot().status}`));
+    expect((await ctx.controller.completeSignIn(ctx.provider.approve(ctx.nav.urls.at(-1) ?? ''))).ok).toBe(true);
+    expect(seen).toEqual(['signed-out:replaced:authenticated', 'signed-in::authenticated']);
+    expect(ctx.controller.getSnapshot().epoch).toBe(before + 2);
+  });
+});
+
+describe('isolated modes', () => {
+  it('local demo never attaches credentials or claims an identity subject', async () => {
+    const provider = createProvider();
+    vi.stubGlobal('fetch', provider.transport);
+    const controller = createAuthController(parseAuthBootstrap({ mode: 'local-demo' }, APP));
+    controllers.push(controller);
+    await controller.signIn('/app');
+    expect(workspaceIdentity(controller.getSnapshot())).toEqual({ kind: 'local-demo', sessionEpoch: 0 });
+    await expect(controller.getAccessToken()).resolves.toBeNull();
+    await controller.fetch('/api/workspaces', { headers: { Authorization: 'Bearer smuggled' } });
+    expect(provider.apiCalls).toEqual([{ url: `${APP}/api/workspaces`, authorization: null }]);
+    await expect(controller.fetch(`${API}/x`)).rejects.toBeInstanceOf(AuthorizationOriginError);
+  });
+
+  it('unconfigured auth performs no network or navigation', async () => {
+    const transport = vi.fn();
+    vi.stubGlobal('fetch', transport);
+    const nav = captureNavigator();
+    const controller = createAuthController(parseAuthBootstrap(undefined, APP), { redirectNavigator: nav.navigator });
+    controllers.push(controller);
+    await controller.signIn('/app');
+    expect(controller.getSnapshot()).toMatchObject({ status: 'disabled', reason: 'unconfigured' });
+    await expect(controller.fetch('/api/workspaces')).rejects.toBeInstanceOf(AuthenticationRequiredError);
+    await expect(controller.completeSignIn(`${APP}/auth/callback?code=a&state=b`)).resolves.toEqual({ ok: false, code: 'invalid_callback' });
+    expect(transport).not.toHaveBeenCalled();
+    expect(nav.urls).toHaveLength(0);
+  });
+});
