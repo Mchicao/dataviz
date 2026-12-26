@@ -14,10 +14,13 @@ priv fn sorted_answer_with(native: str, bindings: str, order: str, extra: str) -
     let fields: Vec<str> = []
     for pair in bindings.split(" ") {
         let parts = split_once(pair, "=") ?? ("", "")
-        let measured = parts.1 == "Total" || parts.1 == "Other" || parts.1 == "Mixed"
+        let counted = split_once(parts.1, ":")
+        let property = if counted is .Some(found) { found.1.clone() } else { parts.1.clone() }
+        let aggregation = if counted is .Some(found) { "\"${found.0}\"" } else { "null" }
+        let measured = property == "Total" || property == "Other" || property == "Mixed"
         let kind = if measured { "Measure" } else { "Column" }
-        let entity = if measured || parts.1 == "Day" { "Sales" } else { "Region" }
-        fields.push("{\"kind\":\"$kind\",\"entity\":\"$entity\",\"property\":\"${parts.1}\",\"aggregation\":null,\"role\":\"${parts.0}\"}")
+        let entity = if measured || property == "Day" { "Sales" } else { "Region" }
+        fields.push("{\"kind\":\"$kind\",\"entity\":\"$entity\",\"property\":\"$property\",\"aggregation\":$aggregation,\"role\":\"${parts.0}\"}")
     }
     let sorted = ""
     if split_once(order, " ") is .Some(parts) {
@@ -107,5 +110,85 @@ test "a single quantity formats maps gauges and funnels" {
     for item in [("map", "Category=Name Size=Total"), ("gauge", "Y=Total"), ("funnel", "Category=Name Y=Total")] {
         let visual = items_of(at(sorted_answer(item.0, item.1, "")?, ["body", "visuals"]))[0].clone()
         assert text_at(visual, ["format_string"]) == .Some("0")
+    }
+}
+
+priv fn role_shown(visual: std.json.Value, role: str) -> str {
+    let alias = after_colon(text_at(visual, ["data_roles", role.clone()]) ?? "")
+    for item in items_of(at(visual, ["query", "select"])) {
+        if text_at(item, ["alias"]) == .Some(alias.clone()) { return sort_name(at(item, ["expression"])) }
+    }
+    "missing $alias"
+}
+
+test "a sorted group that is also counted keeps its role" {
+    for item in [
+        ("columnChart", "Category=Kind Series=Name Y=count:Name", "series", "y_axis"),
+        ("columnChart", "Category=Kind Y=count:Name Series=Name", "series", "y_axis"),
+        ("pivotTable", "Rows=Kind Columns=Name Values=count:Name", "column", "value"),
+    ] {
+        let visual = items_of(at(sorted_answer(item.0, item.1, "")?, ["body", "visuals"]))[0].clone()
+        assert role_shown(visual, item.2) == "Name"
+        assert role_shown(visual, item.3) == "count(Name)"
+    }
+}
+
+priv fn compiled_source(source: str) -> std.json.Value fails { Fail } {
+    read(run(source).to_str() catch { std.Malformed { .. } => "null" })?
+}
+
+priv fn template_source(projection: str) -> str {
+    let source = SORTED_REQUEST.replace("NATIVE", "card").replace("{\"pbix_bindings\":[BINDINGS]ORDER}", "{\"x\":0}")
+    source.replace("\"projections\":null", "\"projections\":{\"Values\":[$projection]}")
+}
+
+test "template projections keep their aggregate" {
+    for item in [
+        (r#"{"queryRef":"Count(Sales.Amount)"}"#, "count_distinct(Amount)"),
+        (r#"{"queryRef":"Count(Sales.Amount)","aggregation":"count"}"#, "count(Amount)"),
+        (r#"{"queryRef":"CountNonNull('Sales'[Amount])"}"#, "count(Amount)"),
+        (r#"{"queryRef":"Sum(Sales.Amount)"}"#, "sum(Amount)"),
+        (r#"{"queryRef":"Sales.Amount"}"#, "Amount"),
+        (r#"{"queryRef":"Sales.Total"}"#, "Total"),
+    ] {
+        let visual = items_of(at(compiled_source(template_source(item.0))?, ["body", "visuals"]))[0].clone()
+        assert role_shown(visual, "value") == item.1
+    }
+}
+
+test "a template aggregate reads its table and not a measure of the same name" {
+    let source = template_source(r#"{"queryRef":"Max(Region.Rank)"}"#).replace("{\"name\":\"Other\"", "{\"name\":\"Rank\"")
+    let visual = items_of(at(compiled_source(source)?, ["body", "visuals"]))[0].clone()
+    let expression = at(items_of(at(visual, ["query", "select"]))[0], ["expression"])
+    assert sort_name(expression) == "max(Rank)"
+    assert text_at(items_of(at(expression, ["children"]))[0], ["entity"]) == .Some("Region")
+}
+
+priv const SAVED_SELECTION: str = r#"{"k":"filter","t":"filter","n":"saved","i":"saved","a":{},"c":[],"r":{"selection":true,"filter":{"From":[{"Name":"r","Entity":"Region","Type":0}],"Where":[{"Condition":{"In":{"Expressions":[{"Column":{"Expression":{"SourceRef":{"Source":"r"}},"Property":"Kind"}}],"Values":[[{"Literal":{"Value":"'West'"}}]]}}}]}}}"#
+priv const FILTERED_CHART: str = r#"{"k":"visual","t":"visual","n":"chart","i":"chart","a":{"visual_type":"columnChart","visual_id":"chart","projections":null},"r":{"pbix_bindings":[{"kind":"Column","entity":"Region","property":"Kind","aggregation":null,"role":"Category"},{"kind":"Measure","entity":"Sales","property":"Total","aggregation":null,"role":"Y"}]},"c":[]}"#
+priv const PAGE_NODE: str = r#""a":{"page_id":"p","width":100.0,"height":100.0},"r":null,"c":[11]"#
+
+priv fn slicer_output(rule: str, has_chart: bool) -> std.json.Value fails { Fail } {
+    let binding = r#"{"kind":"Column","entity":"Region","property":"Kind","aggregation":null,"role":"Values"}"#
+    let source = SORTED_REQUEST.replace("NATIVE", "slicer").replace("BINDINGS", binding).replace("ORDER", "")
+    let nodes = if has_chart { "$SAVED_SELECTION,$FILTERED_CHART" } else { SAVED_SELECTION.clone() }
+    let raw = if rule.is_empty() { "null" } else { "{\"visualInteractions\":[{\"source\":\"v\",\"target\":\"chart\",\"type\":\"$rule\"}]}" }
+    let children = if has_chart { "[11,13]" } else { "[11]" }
+    let page = PAGE_NODE.replace("\"r\":null,\"c\":[11]", "\"r\":$raw,\"c\":$children")
+    let linked = source.replace(PAGE_NODE, page).replace("\"c\":[]}],\"variation_levels\"", "\"c\":[12]},$nodes],\"variation_levels\"")
+    compiled_source(linked)?
+}
+
+test "a saved slicer selection filters only the visuals it reaches" {
+    for item in [("NoFilter", true, "0,0"), ("DataFilter", true, "0,1"), ("", true, "0,1"), ("", false, "0")] {
+        let output = slicer_output(item.0, item.1)?
+        let found: Vec<str> = []
+        for visual in items_of(at(output, ["body", "visuals"])) {
+            assert at(visual, ["query", "filters"]).is_array()
+            found.push(std.text.show(items_of(at(visual, ["query", "filters"])).len()))
+        }
+        assert std.text.join(found, ",") == item.2
+        let saved = items_of(at(items_of(at(output, ["interaction", "pages"]))[0], ["filters"]))
+        assert saved.len() == 1 && at(saved[0], ["values"]).encode() == "[\"West\"]"
     }
 }

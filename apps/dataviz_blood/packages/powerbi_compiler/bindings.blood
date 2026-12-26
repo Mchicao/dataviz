@@ -15,11 +15,28 @@ priv fn legacy_projections(node: Node) -> Vec<PbirBinding> {
             let reference = at(item, ["queryRef"])
             if !truthy(reference) { reference = at(item, ["ref"]) }
             if reference is .Str(text) {
-                if !is_blank(text) { pairs.push(PbirBinding { role: roles[i].clone(), reference: text.clone(), aggregate: .None }) }
+                if is_blank(text) { continue }
+                let declared = text_at(item, ["aggregation"]) ?? ""
+                let aggregate: Option<str> = if known_aggregate(declared) { .Some(declared) } else { .None }
+                pairs.push(PbirBinding { role: roles[i].clone(), reference: text.clone(), aggregate })
             }
         }
     }
     pairs
+}
+
+priv fn aggregated_projection(index: Index, pair: PbirBinding, tables: Tables) -> Option<(str, str)> fails { Fail } {
+    let .Some(wrapped) = aggregate_wrapper(pair.reference, tables)? else { return .None }
+    let operation = (pair.aggregate ?? wrapped.0).clone()
+    if queryref_column(wrapped.1) is .Some(column) {
+        let owner = index.measures.get_cloned(column.name)
+        let is_measure = owner is .Some(table) && table == column.entity
+        if !is_measure {
+            if field_token(index.tokens, column.entity, column.name, true) is .Some(token) { return .Some(("field:$token", operation.clone())) }
+        }
+    }
+    let .Some(resolved) = resolve_projection_ref(index, normalize_queryref(pair.reference, tables)?) else { return .None }
+    if resolved.starts_with("field:") { .Some((resolved.clone(), operation.clone())) } else { .None }
 }
 
 priv fn known_aggregate(name: str) -> bool {
@@ -91,14 +108,24 @@ priv fn visual_roles(node: Node, label: str, kind: str, index: Index, tables: Ta
             note(mut state, "$label: projection role ${repr(tables, pair.role)} has no neutral mapping; skipped")
             continue
         }
-        let found: Option<str> = if is_physical { .Some(pair.reference.clone()) } else { resolve_projection_ref(index, normalize_queryref(pair.reference, tables)?) }
+        let found: Option<str> = .Some(pair.reference.clone())
+        let aggregate = pair.aggregate.clone()
+        if !is_physical {
+            if aggregated_projection(index, pair, tables)? is .Some(target) {
+                found = .Some(target.0.clone())
+                aggregate = .Some(target.1.clone())
+            } else {
+                found = resolve_projection_ref(index, normalize_queryref(pair.reference, tables)?)
+                aggregate = .None
+            }
+        }
         let .Some(resolved) = found else {
             note(mut state, "$label: projection ${repr(tables, pair.role)} -> ${repr(tables, pair.reference)} not resolvable against model; skipped")
             continue
         }
         let repeated = resolved.is_empty()
-        for entry in roles { if (entry.role == neutral || entry.role.starts_with("${neutral}_")) && entry.reference == resolved && entry.aggregate == pair.aggregate { repeated = true } }
-        if !repeated { add_role(mut roles, neutral, resolved, pair.aggregate) }
+        for entry in roles { if (entry.role == neutral || entry.role.starts_with("${neutral}_")) && entry.reference == resolved && entry.aggregate == aggregate { repeated = true } }
+        if !repeated { add_role(mut roles, neutral, resolved, aggregate) }
     }
     roles
 }

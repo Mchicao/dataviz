@@ -119,11 +119,40 @@ const BLOCK_KEYWORDS: &[&str] = &[
     "alternateOf",
 ];
 
+const BOOLEAN_PROPERTIES: &[&str] = &[
+    "isHidden",
+    "isPrivate",
+    "isKey",
+    "isUnique",
+    "isNullable",
+    "isDefault",
+    "isActive",
+    "isAvailableInMdx",
+    "isDefaultLabel",
+    "isDefaultImage",
+    "isNameInferred",
+    "isDataTypeInferred",
+    "isSimpleMeasure",
+    "keepUniqueRows",
+    "discourageImplicitMeasures",
+    "discourageCompositeModels",
+    "forceUniqueNames",
+    "showAsVariationsOnly",
+    "excludeFromModelRefresh",
+    "excludeFromAutomaticAggregations",
+    "systemManaged",
+    "relyOnReferentialIntegrity",
+    "retainDataTillForceCalculate",
+    "fastCombine",
+    "legacyRedirects",
+    "returnErrorValuesAsNull",
+];
+
 pub(crate) fn is_py_space(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
 
-fn property(content: &str) -> Option<(&str, &str)> {
+fn property(content: &str, security: bool) -> Option<(&str, &str)> {
     let key_len = content
         .bytes()
         .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
@@ -133,11 +162,38 @@ fn property(content: &str) -> Option<(&str, &str)> {
     if !(first.is_ascii_alphabetic() || first == b'_') || BLOCK_KEYWORDS.contains(&key) {
         return None;
     }
-    let value = content[key_len..]
-        .trim_matches(is_py_space)
-        .strip_prefix(':')?
-        .trim_matches(is_py_space);
+    let rest = content[key_len..].trim_matches(is_py_space);
+    if rest.is_empty() && !security && BOOLEAN_PROPERTIES.contains(&key) {
+        return Some((key, "true"));
+    }
+    let value = rest.strip_prefix(':')?.trim_matches(is_py_space);
     Some((key, value))
+}
+
+const DESCRIPTION: &str = "///";
+
+fn read_description(lines: &[&str], index: &mut usize) -> String {
+    let level = indent(lines[*index]);
+    let mut text = Vec::new();
+    while let Some(line) = lines.get(*index) {
+        let content = line.trim_matches(is_py_space);
+        if !content.is_empty() {
+            let Some(part) = content
+                .strip_prefix(DESCRIPTION)
+                .filter(|_| indent(line) == level)
+            else {
+                break;
+            };
+            text.push(part.strip_prefix(' ').unwrap_or(part));
+        }
+        *index += 1;
+    }
+    text.join("\n")
+}
+
+fn declares_object(line: &str, level: usize) -> bool {
+    let content = line.trim_matches(is_py_space);
+    indent(line) == level && !content.starts_with(DESCRIPTION) && property(content, false).is_none()
 }
 
 fn py_lines(text: &str) -> PyLines<'_> {
@@ -347,8 +403,20 @@ fn parse_level(
             *index += 1;
             continue;
         }
-        let start = *index;
-        let raw = lines[*index];
+        let mut start = *index;
+        let described = !security
+            && lines[start]
+                .trim_matches(is_py_space)
+                .starts_with(DESCRIPTION);
+        let description = described.then(|| read_description(lines, index));
+        let orphan = described
+            && !lines
+                .get(*index)
+                .is_some_and(|line| declares_object(line, indent(lines[start])));
+        if !orphan {
+            start = *index;
+        }
+        let raw = lines[start];
         let content = raw.trim_matches(is_py_space);
         let (keyword, name, expr, signature) = header(content);
         let legacy = security || matches!(keyword, "role" | "tablePermission");
@@ -366,17 +434,30 @@ fn parse_level(
             raw: raw.into(),
             ..Block::default()
         };
-        *index += 1;
-        if expr == "```" || (content.ends_with('=') && expr.is_empty()) {
-            block.expression = read_expression(lines, index, &mut block, level, legacy)?;
-        } else if !expr.is_empty() && !legacy {
-            let mut following = *index;
-            while following < lines.len() && lines[following].trim_matches(is_py_space).is_empty() {
-                following += 1;
+        if orphan {
+            block = Block {
+                keyword: DESCRIPTION.into(),
+                name: description.unwrap_or_default(),
+                ..Block::default()
+            };
+        } else {
+            if let Some(text) = description {
+                block.properties.insert("description".into(), text);
             }
-            if following < lines.len() && indent_width(lines[following]) >= (level + 2) * 4 {
-                block.expression = "=".to_owned() + expr;
-                block.inline = block.expression.clone();
+            *index += 1;
+            if expr == "```" || (content.ends_with('=') && expr.is_empty()) {
+                block.expression = read_expression(lines, index, &mut block, level, legacy)?;
+            } else if !expr.is_empty() && !legacy {
+                let mut following = *index;
+                while following < lines.len()
+                    && lines[following].trim_matches(is_py_space).is_empty()
+                {
+                    following += 1;
+                }
+                if following < lines.len() && indent_width(lines[following]) >= (level + 2) * 4 {
+                    block.expression = "=".to_owned() + expr;
+                    block.inline = block.expression.clone();
+                }
             }
         }
         while *index < lines.len() {
@@ -393,7 +474,7 @@ fn parse_level(
             {
                 break;
             }
-            if let Some((key, value)) = property(line.trim_matches(is_py_space)) {
+            if let Some((key, value)) = property(line.trim_matches(is_py_space), legacy) {
                 block.properties.insert(key.into(), value.into());
                 block.raw.push('\n');
                 block.raw.push_str(line);

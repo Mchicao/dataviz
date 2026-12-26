@@ -82,10 +82,49 @@ priv fn section_node(section: std.json.Value, index: u64) -> SourceNode fails { 
     let children: Vec<SourceNode> = []
     let containers = items_of(section, "visualContainers")
     for i in 0..containers.len() { children.push(visual_node(containers[i], index, i)?) }
+    identify_repeated_visuals(mut children)
     let node = power_bi_node(["pbit_section", std.text.show(index), name.clone()], "page", "page", name)?
     node.children = move children
     node.raw_payload = .Some(section.clone())
     node
+}
+
+priv fn configured_name(visual: SourceNode) -> str {
+    let raw = visual.raw_payload.clone() ?? .Null
+    let config = member(raw, "config")
+    if config.as_str() is .Some(text) {
+        let .Ok(parsed) = (try parse_json(text)) else { return "" }
+        config = parsed
+    }
+    let name = text_of(config, "name")
+    if dv.pycompat.strip(name).is_empty() { "" } else { name }
+}
+
+priv fn identify_repeated_visuals(mut visuals: Vec<SourceNode>) {
+    let counts = std.BTreeMap.new<str, u64>()
+    for i in 0..visuals.len() {
+        let count = counts.get_cloned(visuals[i].name) ?? 0
+        counts.insert(visuals[i].name.clone(), count + 1)
+    }
+    let used = std.BTreeMap.new<str, ()>()
+    for name in counts.keys_cloned() {
+        if counts.get_cloned(name) == .Some(1) { used.insert(name.clone(), ()) }
+    }
+    for i in 0..visuals.len() {
+        let name = visuals[i].name.clone()
+        if counts.get_cloned(name) == .Some(1) { continue }
+        let fallback = "${name}_$i"
+        let id = configured_name(visuals[i])
+        if id.is_empty() || used.contains(id) { id = fallback.clone() }
+        let attempt: u64 = 1
+        while used.contains(id) {
+            attempt += 1
+            id = "${fallback}_$attempt"
+        }
+        used.insert(id.clone(), ())
+        let attributes = visuals[i].attributes.clone()
+        visuals[i].attributes = with_member(attributes, "visual_id", json_text(id))
+    }
 }
 
 priv fn visual_type(container: std.json.Value) -> str fails { BadSource } {

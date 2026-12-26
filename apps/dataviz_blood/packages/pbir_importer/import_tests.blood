@@ -68,3 +68,48 @@ test "files that are not parsed still count against every limit" {
         assert outcome(InputLimits { max_entries: 13, ..known }) == "input_limit: Project entry limit exceeded"
     }
 }
+
+test "quoted relationship endpoints keep dots and apostrophes" {
+    for item in [
+        ("Sales.'Net.Amount'", "Sales[Net.Amount]", "Sales", "Net.Amount"),
+        ("'O''Brien'.Id", "'O''Brien'[Id]", "O'Brien", "Id"),
+        ("Sales.'Buyer''s.Id'", "Sales[Buyer's.Id]", "Sales", "Buyer's.Id"),
+        ("'East [A].Side'.Id", "'East [A].Side'[Id]", "East [A].Side", "Id"),
+        ("'East.Side'.Id", "'East.Side'[Id]", "East.Side", "Id"),
+        ("East.Side.Id", "East.Side[Id]", "East.Side", "Id"),
+    ] {
+        for source in ["relationship r\n\tfromColumn: ${item.0}\n\ttoColumn: ${item.0}\n", "relationship ${item.1} to ${item.1}\n"] {
+            let blocks = parse_tmdl(source)?
+            let ends = relationship_ends(blocks[0])
+            assert ends.from_table == item.2 && ends.to_table == item.2
+            assert ends.from_columns.len() == 1 && ends.from_columns[0] == item.3
+            assert ends.to_columns.len() == 1 && ends.to_columns[0] == item.3
+        }
+    }
+}
+
+test "descriptions attach to the next object" {
+    let blocks = parse_tmdl("/// First line\n///\n/// a = b\ntable Sales\n\n\t/// Row count\n\tmeasure Rows = COUNTROWS(Sales)\n")?
+    assert blocks.len() == 1 && blocks[0].name == "Sales"
+    assert prop(blocks[0], "description") == "First line\n\na = b"
+    assert blocks[0].children.len() == 1
+    assert prop(blocks[0].children[0], "description") == "Row count"
+    assert blocks[0].children[0].expression == "COUNTROWS(Sales)"
+    let model = parse_tmdl("/// Company\nmodel Model\n\t/// Nothing follows\n")?
+    assert model.len() == 1 && prop(model[0], "description") == "Company"
+    assert model[0].children.len() == 1 && model[0].children[0].keyword == "///"
+}
+
+test "bare booleans equal explicit true outside security roles and expressions" {
+    for source in ["model Model\n\tdiscourageImplicitMeasures\n", "model Model\n\tdiscourageImplicitMeasures: true\n"] {
+        let model = parse_tmdl(source)?
+        assert prop(model[0], "discourageImplicitMeasures") == "true" && model[0].children.is_empty()
+    }
+    let unknown = parse_tmdl("model Model\n\tunknownFlag\n")?
+    assert unknown[0].children.len() == 1
+    let role = parse_tmdl("/// Readers\nrole Readers\n\t/// Unexpected\n\tisHidden\n")?
+    assert role[0].properties.keys_cloned().len() == 1 && role[0].children.len() == 2
+    let fenced = parse_tmdl("measure Rows = $FENCE\n\t\t/// kept\n\t\tisHidden\n\t\tCOUNTROWS(Sales)\n\t\t$FENCE\n\tisHidden\n")?
+    assert fenced[0].expression == "/// kept\nisHidden\nCOUNTROWS(Sales)"
+    assert prop(fenced[0], "isHidden") == "true"
+}

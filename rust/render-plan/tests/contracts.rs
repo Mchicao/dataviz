@@ -795,3 +795,39 @@ fn circles_keep_their_direction_and_what_joins_them() {
         assert!(drawn(style.clone()).is_err(), "{style}");
     }
 }
+
+#[test]
+fn a_slicer_with_every_interaction_off_reaches_no_visual() {
+    let presentation = json!({"pages": [
+        {"page_id": "p", "visuals": [{"visual_id": "s"}, {"visual_id": "a"}, {"visual_id": "b"}]},
+        {"page_id": "alone", "visuals": [{"visual_id": "s"}]},
+    ]});
+    let slicer = |id: &str, targets: Value| json!({"filter_id": id, "is_interactive_slicer": true, "target_visual_ids": targets});
+    let page = |behavior: &str, targets: Value| {
+        json!({"page_id": "p", "cross_filters": [
+            {"source_visual_id": "s", "target_visual_ids": targets, "behavior": behavior}]})
+    };
+    let unreached = |condition: &Value, page: &Value| {
+        dataviz_render_plan::is_unreached_slicer(condition, page, &presentation)
+    };
+    let off = page("none", json!(["a", "b"]));
+    assert!(unreached(&slicer("s", json!([])), &off));
+    assert!(unreached(&slicer("s::1", json!([])), &off));
+    assert!(unreached(
+        &slicer("s", json!([])),
+        &json!({"page_id": "alone"})
+    ));
+    assert!(!unreached(&slicer("s", json!(["a"])), &off));
+    assert!(!unreached(&slicer("control", json!([])), &off));
+    assert!(!unreached(
+        &slicer("s", json!([])),
+        &page("none", json!(["a"]))
+    ));
+    assert!(!unreached(
+        &slicer("s", json!([])),
+        &page("filter", json!(["a", "b"]))
+    ));
+    let mut authored = slicer("s", json!([]));
+    authored["is_interactive_slicer"] = json!(false);
+    assert!(!unreached(&authored, &off));
+}

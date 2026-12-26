@@ -162,7 +162,7 @@ fn filter_reach(model: &SemanticModel) -> BTreeMap<&str, BTreeSet<&str>> {
     )
 }
 
-fn condition(value: &Value) -> Value {
+fn condition(value: &Value, unreached: bool) -> Value {
     let mut request = pick(
         value,
         &[
@@ -174,7 +174,7 @@ fn condition(value: &Value) -> Value {
             "values",
         ],
     );
-    if dataviz_render_plan::is_unselected_slicer(value) {
+    if unreached || dataviz_render_plan::is_unselected_slicer(value) {
         request["is_unselected"] = Value::Bool(true);
     }
     request
@@ -315,13 +315,19 @@ fn presentation_request(presentation: &Value) -> Value {
     json!({"pages": pages})
 }
 
-fn interaction_request(interaction: &Value) -> Value {
+fn interaction_request(interaction: &Value, presentation: &Value) -> Value {
     let pages: Vec<Value> = items(interaction, "pages")
         .iter()
         .map(|page| {
             json!({
                 "page_id": page["page_id"],
-                "filters": items(page, "filters").iter().map(condition).collect::<Vec<_>>(),
+                "filters": items(page, "filters")
+                    .iter()
+                    .map(|item| condition(
+                        item,
+                        dataviz_render_plan::is_unreached_slicer(item, page, presentation),
+                    ))
+                    .collect::<Vec<_>>(),
                 "cross_filters": projected(
                     page,
                     "cross_filters",
@@ -341,7 +347,7 @@ fn interaction_request(interaction: &Value) -> Value {
     json!({
         "global_filters": items(interaction, "global_filters")
             .iter()
-            .map(condition)
+            .map(|item| condition(item, false))
             .collect::<Vec<_>>(),
         "pages": pages,
     })
@@ -402,7 +408,7 @@ fn render_plan_request(ir: &CanonicalIr) -> Value {
         "protocol": PROTOCOL,
         "model": semantic_request(ir),
         "presentation": presentation_request(&ir.presentation),
-        "interaction": interaction_request(&ir.interaction),
+        "interaction": interaction_request(&ir.interaction, &ir.presentation),
         "casefold": casefolds(ir),
     });
     let mut escapes = Map::new();
@@ -649,6 +655,38 @@ mod tests {
         assert!(expected.is_object());
         assert_eq!(compile(true), expected);
         assert!(compile(false).is_null());
+    }
+
+    #[test]
+    fn a_stored_slicer_with_every_interaction_off_filters_nothing() {
+        let (document, _) = fixture();
+        let filters = |behavior: &str| {
+            let mut interaction = document["interaction"].clone();
+            let page = &mut interaction["pages"][0];
+            page["cross_filters"] = json!([{
+                "rule_id": "x", "source_visual_id": "slicer", "behavior": behavior,
+                "target_visual_ids": ["bar", "notes", "hidden"]
+            }]);
+            page["filters"] = json!([{
+                "filter_id": "slicer", "name": "Region", "target_field": "Stores.Región",
+                "operator": "equals", "values": ["Norte"], "scope": "page",
+                "target_visual_ids": [], "is_interactive_slicer": true
+            }]);
+            let ir = CanonicalIr::parse(
+                &document["semantic"],
+                &document["presentation"],
+                &interaction,
+            )
+            .unwrap();
+            let plan = compile_render_plan(&ir).unwrap();
+            let bar = items(&plan, "visuals")
+                .iter()
+                .find(|visual| text(visual, "name") == "bar")
+                .unwrap();
+            items(&bar["query"], "filters").len()
+        };
+        assert_eq!(filters("none"), 1);
+        assert_eq!(filters("filter"), 2);
     }
 
     #[test]

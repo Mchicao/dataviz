@@ -11,6 +11,9 @@ pub const SCHEMA_PAGES: &str = "https://developer.microsoft.com/json-schemas/fab
 pub const SCHEMA_PAGE: &str = "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/page/2.0.0/schema.json";
 pub const SCHEMA_VISUAL: &str = "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/visualContainer/2.5.0/schema.json";
 
+const MISSING_FIELDS: &str = "This visual was not exported because the model has none of its fields. Add it again in Power BI.";
+const UNKNOWN_TYPE: &str = "This visual was not exported because its type cannot be converted to Power BI. Add it again in Power BI.";
+
 #[derive(Debug, Clone)]
 pub struct ResolvedBinding {
     pub role: String,
@@ -783,14 +786,13 @@ fn title_objects(visual: &VisualPresentation) -> Option<Value> {
 fn textbox_fallback(
     vid: &str,
     visual: &VisualPresentation,
-    intent: &str,
     reason: &str,
 ) -> Result<Value, ExportError> {
     let pos = position(visual)?;
     let message = if visual.title.is_empty() {
-        format!("[bridge] visual neutro '{intent}' pendiente de autor\u{00c3}\u{00ad}a")
+        "Untitled visual"
     } else {
-        visual.title.clone()
+        visual.title.as_str()
     };
     let mut doc = Map::new();
     doc.insert(
@@ -811,7 +813,7 @@ fn textbox_fallback(
                                 {
                                     "textRuns": [
                                         {
-                                            "value": format!("{message}\n[{reason}]"),
+                                            "value": format!("{message}\n{reason}"),
                                             "textStyle": {
                                                 "fontFamily": "Segoe UI",
                                                 "fontSize": "14px",
@@ -847,13 +849,7 @@ pub fn render_visual_json(
             "intent visual desconocido {}: degradado a textbox",
             py_repr_str(intent)
         ));
-        let fallback = textbox_fallback(
-            &vid,
-            visual,
-            intent,
-            &format!("unknown intent {}", py_repr_str(intent)),
-        )?;
-        return Ok((fallback, notes));
+        return Ok((textbox_fallback(&vid, visual, UNKNOWN_TYPE)?, notes));
     };
 
     if !is_native {
@@ -872,10 +868,7 @@ pub fn render_visual_json(
             "visual {} sin bindings resueltos: degradado a textbox con bindings preservados",
             py_repr_str(intent)
         ));
-        return Ok((
-            textbox_fallback(&vid, visual, intent, "unresolved bindings")?,
-            notes,
-        ));
+        return Ok((textbox_fallback(&vid, visual, MISSING_FIELDS)?, notes));
     }
 
     let mut visual_inner = Map::new();

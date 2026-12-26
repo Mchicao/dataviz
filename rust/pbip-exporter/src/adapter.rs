@@ -1014,6 +1014,37 @@ fn pbip_entry(
     )
 }
 
+fn table_stems<'a>(names: &[&'a str]) -> HashMap<&'a str, String> {
+    let reserved: HashSet<String> = names
+        .iter()
+        .map(|name| safe_stem(name).to_ascii_lowercase())
+        .collect();
+    let mut used: HashSet<String> = HashSet::new();
+    let mut suffixes: HashMap<String, usize> = HashMap::new();
+    let mut stems: HashMap<&str, String> = HashMap::new();
+    for &name in names {
+        if stems.contains_key(name) {
+            continue;
+        }
+        let stem = safe_stem(name);
+        let folded = stem.to_ascii_lowercase();
+        let mut chosen = stem.clone();
+        if !used.insert(folded.clone()) {
+            let suffix = suffixes.entry(folded).or_insert(2);
+            loop {
+                chosen = format!("{stem}_{suffix}");
+                *suffix += 1;
+                let key = chosen.to_ascii_lowercase();
+                if !reserved.contains(&key) && used.insert(key) {
+                    break;
+                }
+            }
+        }
+        stems.insert(name, chosen);
+    }
+    stems
+}
+
 fn build_semantic_model(
     model_folder: &str,
     model: &SemanticModel,
@@ -1129,6 +1160,8 @@ fn build_semantic_model(
         rows: vec![vec![Value::Number(1.into())]],
     };
 
+    let table_names: Vec<&str> = tables.iter().map(|table| table.name.as_str()).collect();
+    let stems = table_stems(&table_names);
     for entity in &tables {
         let owns: Vec<&Metric> = model
             .metrics
@@ -1163,9 +1196,9 @@ fn build_semantic_model(
         for note in table_notes {
             approximations.push(make_approx("tmdl_table", &entity.name, note));
         }
-        let safe = safe_stem(&entity.name);
+        let stem = &stems[entity.name.as_str()];
         files.push(PBIPFile::new(
-            format!("{model_folder}/definition/tables/{safe}.tmdl"),
+            format!("{model_folder}/definition/tables/{stem}.tmdl"),
             table_tmdl,
             "tmdl",
         )?);

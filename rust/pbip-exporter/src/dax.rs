@@ -152,7 +152,7 @@ fn scalar_func_to_dax(name: &str) -> Option<&'static str> {
         "date_diff" => Some("DATEDIFF"),
         "today" => Some("TODAY"),
         "now" => Some("NOW"),
-        "contains" => Some("CONTAINSSTRING"),
+        "contains" => Some("CONTAINSSTRINGEXACT"),
         _ => None,
     }
 }
@@ -357,6 +357,37 @@ fn translate(
     }
 }
 
+fn literal_count(expr: &Expression) -> Option<u64> {
+    if expr.kind == "literal" {
+        expr.value.as_u64()
+    } else {
+        None
+    }
+}
+
+fn substring_to_dax(expr: &Expression, text: &str, start: &str, length: &str) -> String {
+    if literal_count(&expr.children[2]).is_some() {
+        if start == format!("(LEN({text}) - {length})") {
+            return format!("RIGHT({text}, {length})");
+        }
+        if let Some(position) =
+            literal_count(&expr.children[1]).and_then(|start| start.checked_add(1))
+        {
+            return format!("MID({text}, {position}, {length})");
+        }
+    }
+    format!("MID({text}, MAX({start}, 0) + 1, MAX({length} + MIN({start}, 0), 0))")
+}
+
+fn contains_to_dax(expr: &Expression, text: &str, pattern: &str) -> String {
+    let needle = &expr.children[1];
+    let search = format!("CONTAINSSTRINGEXACT({text}, {pattern})");
+    if needle.kind == "literal" && needle.value.as_str().is_some_and(|text| !text.is_empty()) {
+        return search;
+    }
+    format!("IF(ISBLANK({text}) || ISBLANK({pattern}), FALSE(), LEN({pattern}) = 0 || {search})")
+}
+
 fn func_to_dax(
     expr: &Expression,
     notes: &mut Vec<String>,
@@ -387,6 +418,13 @@ fn func_to_dax(
                 return Err(ExportError::value_error("date_trunc unit is not supported"));
             }
         });
+    }
+    match (name, args.as_slice()) {
+        ("substring", [text, start, length]) => {
+            return Ok(substring_to_dax(expr, text, start, length));
+        }
+        ("contains", [text, pattern]) => return Ok(contains_to_dax(expr, text, pattern)),
+        _ => {}
     }
     let dax_name = match scalar_func_to_dax(name) {
         Some(mapped) => mapped.to_string(),

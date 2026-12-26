@@ -488,13 +488,43 @@ fn load_visual_config(raw: Option<&Map<String, Value>>) -> Map<String, Value> {
 
 fn legacy_projections(raw: Option<&Map<String, Value>>) -> Value {
     let config = load_visual_config(raw);
-    config
-        .get("singleVisual")
-        .and_then(Value::as_object)
-        .and_then(|single| single.get("projections"))
+    let Some(single) = config.get("singleVisual").and_then(Value::as_object) else {
+        return Value::Null;
+    };
+    let Some(mut projections) = single
+        .get("projections")
         .filter(|value| value.is_object())
         .cloned()
-        .unwrap_or(Value::Null)
+    else {
+        return Value::Null;
+    };
+    let aggregates: HashMap<&str, &str> = single
+        .get("prototypeQuery")
+        .and_then(|query| query["Select"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let function = usize::try_from(item["Aggregation"]["Function"].as_u64()?).ok()?;
+            let aggregate =
+                ["sum", "avg", "count_distinct", "min", "max", "count"].get(function)?;
+            Some((item["Name"].as_str()?, *aggregate))
+        })
+        .collect();
+    for item in projections
+        .as_object_mut()
+        .into_iter()
+        .flat_map(Map::values_mut)
+        .filter_map(Value::as_array_mut)
+        .flatten()
+    {
+        if let Some(aggregate) = item["queryRef"]
+            .as_str()
+            .and_then(|name| aggregates.get(name))
+        {
+            item["aggregation"] = json!(aggregate);
+        }
+    }
+    projections
 }
 
 fn column_format(node: &SourceNode) -> Option<String> {
@@ -2133,6 +2163,67 @@ mod tests {
         assert_eq!(
             compiled.render_plan["metadata"]["diagnostics"],
             json!(compiled.notes)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_template_with_two_cards_keeps_both_and_their_aggregates() {
+        use std::io::Write;
+        let card = |name: &str, reference: &str, function: u64| {
+            json!({"config": json!({"name": name, "singleVisual": {
+                "visualType": "card",
+                "projections": {"Values": [{"queryRef": reference}]},
+                "prototypeQuery": {"Select": [{"Name": reference, "Aggregation": {
+                    "Function": function,
+                    "Expression": {"Column": {"Property": "Region"}}
+                }}]}
+            }}).to_string()})
+        };
+        let layout = json!({"sections": [{"name": "Page", "visualContainers": [
+            card("first", "Count(Sales.Region)", 2),
+            card("second", "CountNonNull(Sales.Region)", 5),
+        ]}]});
+        let schema = json!({"model": {"tables": [
+            {"name": "Sales", "columns": [{"name": "Region", "dataType": "string"}]}]}});
+        let workspace = tempfile::tempdir().unwrap();
+        let source = workspace.path().join("source.pbit");
+        let mut zip = zip::ZipWriter::new(File::create(&source).unwrap());
+        for (name, body) in [("DataModelSchema", schema), ("Report/Layout", layout)] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(body.to_string().as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        let ast = migration::pbit::import_pbit(
+            &super::super::archive::Archives::default(),
+            &source,
+            workspace.path(),
+            ArchiveLimits {
+                max_files: 10,
+                max_expanded_bytes: 65_536,
+            },
+        )
+        .unwrap();
+        let compiled = Native
+            .compile_native(&ast, sample_model(), Vec::new())
+            .await
+            .unwrap();
+        let found: Vec<(&str, &str)> = compiled.render_plan["visuals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|visual| {
+                (
+                    visual["name"].as_str().unwrap(),
+                    visual["query"]["select"][0]["expression"]["name"]
+                        .as_str()
+                        .unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [("Page::first", "count_distinct"), ("Page::second", "count")]
         );
     }
 

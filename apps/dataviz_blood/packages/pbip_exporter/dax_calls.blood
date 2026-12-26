@@ -24,7 +24,7 @@ priv fn scalar_name(name: str) -> Option<str> {
         "date_diff" => .Some("DATEDIFF"),
         "today" => .Some("TODAY"),
         "now" => .Some("NOW"),
-        "contains" => .Some("CONTAINSSTRING"),
+        "contains" => .Some("CONTAINSSTRINGEXACT"),
         _ => .None,
     }
 }
@@ -41,6 +41,26 @@ priv fn truncated_date(date: str, unit: str) -> str fails { ExportError } {
     }
 }
 
+priv fn literal_count(expr: Expression) -> Option<u64> {
+    if expr.kind != "literal" { return .None }
+    expr.value.as_u64()
+}
+
+priv fn substring_to_dax(expr: Expression, content: str, start: str, length: str) -> str {
+    if literal_count(expr.children[2]).is_some() {
+        if start == "(LEN($content) - $length)" { return "RIGHT($content, $length)" }
+        if literal_count(expr.children[1]) is .Some(from) && from < std.u64.MAX { return "MID($content, ${from + 1}, $length)" }
+    }
+    "MID($content, MAX($start, 0) + 1, MAX($length + MIN($start, 0), 0))"
+}
+
+priv fn contains_to_dax(expr: Expression, content: str, pattern: str) -> str {
+    let needle = expr.children[1].clone()
+    let search = "CONTAINSSTRINGEXACT($content, $pattern)"
+    if needle.kind == "literal" && !(needle.value.as_str() ?? "").is_empty() { return search }
+    "IF(ISBLANK($content) || ISBLANK($pattern), FALSE(), LEN($pattern) = 0 || $search)"
+}
+
 priv fn special_function(expr: Expression, args: Vec<str>, mut notes: Vec<str>) -> Option<str> fails { ExportError } {
     match expr.name {
         "date_trunc" => {
@@ -49,6 +69,8 @@ priv fn special_function(expr: Expression, args: Vec<str>, mut notes: Vec<str>) 
             let .Some(name) = unit else { fail value_error("date_trunc requires a date and a literal unit") }
             .Some(truncated_date(args[0], name)?)
         }
+        "substring" if args.len() == 3 => .Some(substring_to_dax(expr, args[0], args[1], args[2])),
+        "contains" if args.len() == 2 => .Some(contains_to_dax(expr, args[0], args[1])),
         "to_string" => {
             if args.is_empty() { fail value_error("to_string requires at least one argument") }
             .Some("FORMAT(${args[0]}, \"\")")

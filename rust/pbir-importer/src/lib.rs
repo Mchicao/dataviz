@@ -603,35 +603,50 @@ fn table_node(
     )
 }
 
+fn unquoted_part(part: &str) -> String {
+    let part = part.trim_matches(is_py_space);
+    if part.len() >= 2 && part.starts_with('\'') && part.ends_with('\'') {
+        part[1..part.len() - 1].replace("''", "'")
+    } else {
+        part.to_owned()
+    }
+}
+
+fn unquoted_positions(text: &str, separator: char) -> impl Iterator<Item = usize> {
+    let mut quoted = false;
+    let mut opening = true;
+    text.char_indices().filter_map(move |(index, c)| {
+        if c == '\'' && (quoted || opening) {
+            quoted = !quoted;
+            opening = !quoted;
+            return None;
+        }
+        if quoted {
+            return None;
+        }
+        opening = c == separator || (opening && is_py_space(c));
+        (c == separator).then_some(index)
+    })
+}
+
 fn split_property_ref(raw: &str) -> (String, String) {
     let text = raw.trim_matches(is_py_space);
-    let Some((table, column)) = text.rsplit_once('.') else {
+    let Some(dot) = unquoted_positions(text, '.').last() else {
         return (String::new(), String::new());
     };
-    let unquote = |part: &str| {
-        let part = part.trim_matches(is_py_space);
-        if part.len() >= 2 && part.starts_with('\'') && part.ends_with('\'') {
-            part[1..part.len() - 1].replace("''", "'")
-        } else {
-            part.to_owned()
-        }
-    };
-    (unquote(table), unquote(column))
+    (unquoted_part(&text[..dot]), unquoted_part(&text[dot + 1..]))
 }
 
 fn split_ref(raw: &str) -> (String, String) {
     let text = raw.trim_matches(is_py_space);
-    let Some(open) = text.find('[').filter(|_| text.ends_with(']')) else {
+    let Some(open) = unquoted_positions(text, '[')
+        .next()
+        .filter(|_| text.ends_with(']'))
+    else {
         return (String::new(), String::new());
     };
     let column = text[open + 1..text.len() - 1].to_owned();
-    let table = text[..open].trim_matches(is_py_space);
-    let table = if table.starts_with('\'') && table.ends_with('\'') {
-        table.get(1..table.len().saturating_sub(1)).unwrap_or("")
-    } else {
-        table
-    };
-    (table.to_owned(), column)
+    (unquoted_part(&text[..open]), column)
 }
 
 fn role(b: &Block) -> Result<Value> {

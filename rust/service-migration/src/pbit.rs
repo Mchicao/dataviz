@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use dataviz_pycompat::{scalar_text, strip, truthy};
@@ -509,6 +510,7 @@ fn section_node(section: &Object, index: usize) -> AstResult<SourceNode> {
         for (visual, container) in containers.iter().enumerate() {
             children.push(visual_node(fields(container)?, index, visual)?);
         }
+        identify_repeated_visuals(&mut children);
     }
     let mut node = SourceNode::power_bi(
         stable_node_id(POWER_BI, &["pbit_section", &index.to_string(), &name])?,
@@ -519,6 +521,48 @@ fn section_node(section: &Object, index: usize) -> AstResult<SourceNode> {
     node.children = children;
     node.raw_payload = Some(section.clone());
     Ok(node)
+}
+
+fn configured_name(visual: &SourceNode) -> Option<String> {
+    let parsed;
+    let config = match visual.raw_payload.as_ref()?.get("config")? {
+        Value::String(text) => {
+            parsed = serde_json::from_str::<Value>(text).ok()?;
+            &parsed
+        }
+        config => config,
+    };
+    config["name"]
+        .as_str()
+        .filter(|name| !name.trim().is_empty())
+        .map(str::to_owned)
+}
+
+fn identify_repeated_visuals(visuals: &mut [SourceNode]) {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for visual in visuals.iter() {
+        *counts.entry(visual.name.clone()).or_default() += 1;
+    }
+    let mut used: HashSet<String> = counts
+        .iter()
+        .filter(|(_, count)| **count == 1)
+        .map(|(name, _)| name.clone())
+        .collect();
+    for (index, visual) in visuals.iter_mut().enumerate() {
+        if counts[&visual.name] == 1 {
+            continue;
+        }
+        let fallback = format!("{}_{index}", visual.name);
+        let mut id = configured_name(visual)
+            .filter(|name| !used.contains(name))
+            .unwrap_or_else(|| fallback.clone());
+        let mut attempt = 1;
+        while !used.insert(id.clone()) {
+            attempt += 1;
+            id = format!("{fallback}_{attempt}");
+        }
+        visual.attributes.insert("visual_id".into(), id.into());
+    }
 }
 
 fn visual_type(container: &Object) -> AstResult<String> {
@@ -698,6 +742,41 @@ mod tests {
         assert_eq!(band.attributes["source_column"], "Band");
         assert_eq!(band.attributes["materialized_calculation"], true);
         assert_eq!(day.attributes["snapshot_whole_days"], true);
+    }
+
+    #[test]
+    fn repeated_visual_types_get_stable_unique_ids() {
+        let container = |kind: &str, name: Value| json!({"config": json!({"name": name, "singleVisual": {"visualType": kind}}).to_string()});
+        let section = object(json!({"name": "Page", "visualContainers": [
+            container("card", json!("a1")),
+            container("card", json!("a1")),
+            container("card", Value::Null),
+            container("card", json!("barChart")),
+            container("barChart", json!("b1")),
+        ]}));
+        let ids = || -> Vec<Option<String>> {
+            section_node(&section, 0)
+                .unwrap()
+                .children
+                .iter()
+                .map(|visual| {
+                    let id = visual.attributes.get("visual_id")?;
+                    Some(id.as_str().unwrap().to_owned())
+                })
+                .collect()
+        };
+        let found = ids();
+        assert_eq!(
+            found.iter().map(Option::as_deref).collect::<Vec<_>>(),
+            [
+                Some("a1"),
+                Some("card_1"),
+                Some("card_2"),
+                Some("card_3"),
+                None
+            ]
+        );
+        assert_eq!(ids(), found);
     }
 
     #[test]

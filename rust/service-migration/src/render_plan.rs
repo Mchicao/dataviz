@@ -385,12 +385,14 @@ const CONDITION: [&str; 6] = [
     "values",
 ];
 
-fn conditions(value: &Value, key: &str) -> Vec<Value> {
+fn conditions(value: &Value, key: &str, presentation: &Value) -> Vec<Value> {
     items(value, key)
         .iter()
         .map(|item| {
             let mut request = pick(item, &CONDITION);
-            if dataviz_render_plan::is_unselected_slicer(item) {
+            if dataviz_render_plan::is_unreached_slicer(item, value, presentation)
+                || dataviz_render_plan::is_unselected_slicer(item)
+            {
                 request["is_unselected"] = true.into();
             }
             request
@@ -398,13 +400,13 @@ fn conditions(value: &Value, key: &str) -> Vec<Value> {
         .collect()
 }
 
-fn interaction_request(interaction: &Value) -> Value {
+fn interaction_request(interaction: &Value, presentation: &Value) -> Value {
     let pages: Vec<_> = items(interaction, "pages")
         .iter()
         .map(|page| {
             json!({
                 "page_id": page["page_id"],
-                "filters": conditions(page, "filters"),
+                "filters": conditions(page, "filters", presentation),
                 "cross_filters": projected(
                     page,
                     "cross_filters",
@@ -422,7 +424,7 @@ fn interaction_request(interaction: &Value) -> Value {
         })
         .collect();
     json!({
-        "global_filters": conditions(interaction, "global_filters"),
+        "global_filters": conditions(interaction, "global_filters", presentation),
         "pages": pages,
     })
 }
@@ -479,7 +481,7 @@ fn render_plan_request(model: &Value, presentation: &Value, interaction: &Value)
         "protocol": PROTOCOL,
         "model": semantic_request(model, presentation)?,
         "presentation": presentation_request(presentation),
-        "interaction": interaction_request(interaction),
+        "interaction": interaction_request(interaction, presentation),
         "casefold": casefolds(model, presentation),
     });
     let mut escapes = Map::new();
@@ -586,6 +588,25 @@ mod tests {
         declare_slicer_selections(&mut body, &interaction);
         assert_eq!(body["interactions"][0]["values"], json!([1, 9]));
         assert_eq!(body["interactions"][1]["values"], json!([]));
+    }
+
+    #[test]
+    fn a_slicer_with_every_interaction_off_is_skipped() {
+        let presentation = json!({"pages": [
+            {"page_id": "p", "visuals": [{"visual_id": "s"}, {"visual_id": "a"}]}]});
+        let skipped = |behavior: &str| {
+            let interaction = json!({"pages": [{
+                "page_id": "p",
+                "filters": [{"filter_id": "s", "is_interactive_slicer": true,
+                    "operator": "equals", "values": ["West"], "target_visual_ids": []}],
+                "cross_filters": [{"rule_id": "r", "source_visual_id": "s",
+                    "target_visual_ids": ["a"], "behavior": behavior}],
+            }]});
+            interaction_request(&interaction, &presentation)["pages"][0]["filters"][0]["is_unselected"]
+                == true
+        };
+        assert!(skipped("none"));
+        assert!(!skipped("filter"));
     }
 
     #[test]

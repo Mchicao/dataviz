@@ -37,6 +37,37 @@ priv fn anchor_entity(home: str) -> Entity {
     Entity { name: home.clone(), fields: [Field { name: "__bridge_anchor", data_type: "integer", is_key: true }], hidden: true }
 }
 
+priv fn table_stems(names: Vec<str>) -> Vec<str> {
+    let reserved = Names.new()
+    for name in names { let _ = reserved.claim(std.text.lower(safe_stem(name))) }
+    let used = Names.new()
+    let suffixes = std.BTreeMap.new<str, u64>()
+    let chosen = std.BTreeMap.new<str, str>()
+    let out: Vec<str> = []
+    for name in names {
+        if chosen.get_cloned(name) is .Some(known) {
+            out.push(known)
+            continue
+        }
+        let stem = safe_stem(name)
+        let folded = std.text.lower(stem)
+        let candidate = stem.clone()
+        if !used.claim(folded) {
+            let suffix = suffixes.get_cloned(folded) ?? 2
+            loop {
+                candidate = "${stem}_$suffix"
+                suffix += 1
+                let key = std.text.lower(candidate)
+                if !reserved.seen.contains(key) && used.claim(key) { break }
+            }
+            suffixes.insert(folded.clone(), suffix)
+        }
+        chosen.insert(name.clone(), candidate.clone())
+        out.push(candidate)
+    }
+    out
+}
+
 priv fn Export.table_source(x: Export, entity: Entity) -> Table fails { ExportError } {
     for parameter in x.model.parameters {
         if entity.name == "_Parameter_${parameter.name}" {
@@ -54,7 +85,7 @@ priv fn Export.table_source(x: Export, entity: Entity) -> Table fails { ExportEr
     Table { entity: entity.clone(), dataset: x.datasets[slot].clone() }
 }
 
-priv fn Export.table_file(mut x: Export, folder: str, entity: Entity) fails { ExportError } {
+priv fn Export.table_file(mut x: Export, folder: str, stem: str, entity: Entity) fails { ExportError } {
     let table = x.table_source(entity)?
     let owned: Vec<Metric> = []
     for metric in x.model.metrics {
@@ -68,7 +99,7 @@ priv fn Export.table_file(mut x: Export, folder: str, entity: Entity) fails { Ex
     }
     let rendered = render_table(table.entity, table.dataset, owned, parameters, table.parameter)?
     for note in rendered.notes { x.approximate("tmdl_table", entity.name, note) }
-    x.files.push(project_file("$folder/definition/tables/${safe_stem(entity.name)}.tmdl", rendered.content, "tmdl")?)
+    x.files.push(project_file("$folder/definition/tables/$stem.tmdl", rendered.content, "tmdl")?)
 }
 
 pub fn Export.semantic_model(mut x: Export, folder: str, display_name: str, strategy: str) fails { ExportError } {
@@ -93,7 +124,8 @@ pub fn Export.semantic_model(mut x: Export, folder: str, display_name: str, stra
     let entities = x.model.entities.clone()
     if x.synthesized { entities.push(anchor_entity(x.home)) }
     for parameter in x.model.parameters { entities.push(parameter_table(parameter).entity.clone()) }
-    for entity in entities { x.table_file(folder, entity)? }
+    let stems = table_stems([entity.name.clone() for entity in entities])
+    for i in 0..entities.len() { x.table_file(folder, stems[i], entities[i])? }
     x.platform_file(folder, "SemanticModel", display_name)?
     x.write_json("$folder/definition.pbism", object_value([
         ("$$schema", schema_url("item/semanticModel/definitionProperties/1.0.0")),

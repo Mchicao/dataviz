@@ -1,6 +1,7 @@
 namespace dv.pbir_importer
 
 priv const FENCE: str = "\u{60}\u{60}\u{60}"
+priv const DESCRIPTION: str = "///"
 priv const UNTERMINATED: str = "Unterminated fenced TMDL expression"
 
 priv struct Block {
@@ -104,6 +105,19 @@ priv fn known(key: str) -> bool {
     }
 }
 
+priv fn boolean_property(key: str) -> bool {
+    match key {
+        "isHidden" | "isPrivate" | "isKey" | "isUnique"
+        | "isNullable" | "isDefault" | "isActive" | "isAvailableInMdx"
+        | "isDefaultLabel" | "isDefaultImage" | "isNameInferred" | "isDataTypeInferred"
+        | "isSimpleMeasure" | "keepUniqueRows" | "discourageImplicitMeasures" | "discourageCompositeModels"
+        | "forceUniqueNames" | "showAsVariationsOnly" | "excludeFromModelRefresh" | "excludeFromAutomaticAggregations"
+        | "systemManaged" | "relyOnReferentialIntegrity" | "retainDataTillForceCalculate" | "fastCombine"
+        | "legacyRedirects" | "returnErrorValuesAsNull" => true,
+        _ => false,
+    }
+}
+
 priv fn identifier_len(content: str) -> u64 {
     let i: u64 = 0
     while i < content.len() {
@@ -114,10 +128,11 @@ priv fn identifier_len(content: str) -> u64 {
     i
 }
 
-priv fn property(content: str) -> Option<(str, str)> {
+priv fn property(content: str, security: bool) -> Option<(str, str)> {
     let n = identifier_len(content)
     if n == 0 || known(content[0..n]) { return .None }
     let rest = dv.pycompat.strip(content[n..])
+    if rest.is_empty() && !security && boolean_property(content[0..n]) { return .Some((content[0..n].clone(), "true")) }
     if !rest.starts_with(":") { return .None }
     .Some((content[0..n].clone(), dv.pycompat.strip(rest[1..])))
 }
@@ -233,7 +248,7 @@ priv struct Frame {
     block: Block
 }
 
-priv fn parse_block(lines: Vec<str>, mut at: u64, security: bool) -> Frame fails { Error } {
+priv fn declared_block(lines: Vec<str>, mut at: u64, security: bool) -> Frame fails { Error } {
     let start = at
     let content = dv.pycompat.strip(lines[at])
     let b = header(content, lines[at])
@@ -252,6 +267,41 @@ priv fn parse_block(lines: Vec<str>, mut at: u64, security: bool) -> Frame fails
         }
     }
     Frame { start, level, legacy, block: b }
+}
+
+priv fn read_description(lines: Vec<str>, mut at: u64) -> str {
+    let level = indent(lines[at], false)
+    let text: Vec<str> = []
+    while at < lines.len() {
+        let content = dv.pycompat.strip(lines[at])
+        if !content.is_empty() {
+            if !content.starts_with(DESCRIPTION) || indent(lines[at], false) != level { break }
+            let part = content[DESCRIPTION.len()..].clone()
+            text.push(if part.starts_with(" ") { part[1..].clone() } else { part.clone() })
+        }
+        at += 1
+    }
+    join_lines(text, 0, text.len())
+}
+
+priv fn declares_object(line: str, level: u64) -> bool {
+    let content = dv.pycompat.strip(line)
+    indent(line, false) == level && !content.starts_with(DESCRIPTION) && property(content, false).is_none()
+}
+
+priv fn parse_block(lines: Vec<str>, mut at: u64, security: bool) -> Frame fails { Error } {
+    if security || !dv.pycompat.strip(lines[at]).starts_with(DESCRIPTION) { return declared_block(lines, mut at, security)? }
+    let start = at
+    let level = indent(lines[at], false)
+    let description = read_description(lines, mut at)
+    if at == lines.len() || !declares_object(lines[at], level) {
+        let orphan = Block { keyword: DESCRIPTION, name: description, signature: "", inline: "", expression: "",
+            properties: std.BTreeMap.new<str, str>(), children: [], raw: "" }
+        return Frame { start, level, legacy: false, block: orphan }
+    }
+    let frame = declared_block(lines, mut at, false)?
+    frame.block.properties.insert("description", description)
+    frame
 }
 
 priv fn parse_tmdl(text: str) -> Vec<Block> fails { Error } {
@@ -278,7 +328,7 @@ priv fn parse_tmdl(text: str) -> Vec<Block> fails { Error } {
                 frame.block.raw = join_lines(lines, frame.start, end)
             }
             if stack.is_empty() { out.push(frame.block) } else { stack[top - 1].block.children.push(frame.block) }
-        } else if property(dv.pycompat.strip(lines[at])) is .Some((key, value)) {
+        } else if property(dv.pycompat.strip(lines[at]), legacy) is .Some((key, value)) {
             stack[top].block.properties.insert(key.clone(), value.clone())
             stack[top].block.raw.push("\n")
             stack[top].block.raw.push(lines[at])

@@ -16,29 +16,49 @@ pub struct Semantics {
     pub clause_target: String,
 }
 
-const AGGREGATE_WRAPPERS: [&str; 7] = [
-    "avg",
-    "average",
-    "count",
-    "countnonull",
-    "distinctcount",
-    "max",
-    "min",
+const AGGREGATE_WRAPPERS: [(&str, &str); 9] = [
+    ("sum", "sum"),
+    ("avg", "avg"),
+    ("average", "avg"),
+    ("count", "count_distinct"),
+    ("countnonull", "count"),
+    ("countnonnull", "count"),
+    ("distinctcount", "count_distinct"),
+    ("max", "max"),
+    ("min", "min"),
 ];
 
+pub fn aggregate_wrapper<'a>(
+    value: &'a str,
+    tables: &Tables,
+) -> Res<Option<(&'static str, &'a str)>> {
+    let Some((wrapper, body)) = strip(value).split_once('(') else {
+        return Ok(None);
+    };
+    let Some(body) = body.strip_suffix(')') else {
+        return Ok(None);
+    };
+    let folded = tables.casefold(strip(wrapper))?;
+    Ok(AGGREGATE_WRAPPERS
+        .iter()
+        .find(|(name, _)| *name == folded)
+        .map(|(_, aggregate)| (*aggregate, strip(body))))
+}
+
+pub fn queryref_column(text: &str) -> Option<(String, String)> {
+    let (table, column) = match text.strip_suffix(']') {
+        Some(text) => text.rsplit_once('[')?,
+        None => text.rsplit_once('.')?,
+    };
+    let clean = |part: &str| strip(part).trim_matches('\'').to_owned();
+    Some((clean(table).replace("''", "'"), clean(column)))
+}
+
 pub fn normalize_queryref(value: &str, tables: &Tables) -> Res<String> {
-    let mut text = strip(value).to_owned();
-    if text.is_empty() {
-        return Ok(text);
-    }
-    if let Some((wrapper, body)) = text.split_once('(')
-        && text.ends_with(')')
-    {
-        let folded = tables.casefold(strip(wrapper))?;
-        if folded == "sum" || AGGREGATE_WRAPPERS.contains(&folded.as_str()) {
-            text = strip(&body[..body.len() - 1]).to_owned();
-        }
-    }
+    let text = match aggregate_wrapper(value, tables)? {
+        Some((_, body)) => body,
+        None => strip(value),
+    };
     if text.contains('[') && text.ends_with(']') {
         let start = text.rfind('[').map_or(0, |index| index + 1);
         return Ok(strip(&text[start..text.len() - 1])

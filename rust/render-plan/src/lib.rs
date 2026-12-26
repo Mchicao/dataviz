@@ -1371,6 +1371,45 @@ pub fn is_unselected_slicer(condition: &Value) -> bool {
         && condition["values"].as_array().is_none_or(Vec::is_empty)
 }
 
+fn entries<'a>(value: &'a Value, key: &str) -> &'a [Value] {
+    value[key].as_array().map_or(&[], Vec::as_slice)
+}
+
+pub fn is_unreached_slicer(condition: &Value, page: &Value, presentation: &Value) -> bool {
+    if condition["is_interactive_slicer"] != true
+        || !entries(condition, "target_visual_ids").is_empty()
+    {
+        return false;
+    }
+    let filter_id = condition["filter_id"].as_str().unwrap_or_default();
+    let visuals: Vec<&str> = entries(presentation, "pages")
+        .iter()
+        .filter(|shown| shown["page_id"] == page["page_id"])
+        .flat_map(|shown| entries(shown, "visuals"))
+        .filter_map(|visual| visual["visual_id"].as_str())
+        .collect();
+    let owner = visuals.iter().find(|id| {
+        filter_id.strip_prefix(**id).is_some_and(|rest| {
+            rest.is_empty()
+                || rest.strip_prefix("::").is_some_and(|part| {
+                    !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+                })
+        })
+    });
+    owner.is_some_and(|owner| {
+        visuals.iter().all(|id| {
+            id == owner
+                || entries(page, "cross_filters").iter().any(|rule| {
+                    rule["source_visual_id"] == **owner
+                        && matches!(rule["behavior"].as_str(), Some("none" | "highlight"))
+                        && entries(rule, "target_visual_ids")
+                            .iter()
+                            .any(|target| target == *id)
+                })
+        })
+    })
+}
+
 fn condition(value: &Value) -> Result<()> {
     keys(
         value,

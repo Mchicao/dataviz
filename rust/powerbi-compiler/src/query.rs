@@ -13,6 +13,7 @@ pub struct Cond {
     pub scope: &'static str,
     pub target_visual_ids: Vec<String>,
     pub interactive: bool,
+    pub inert: bool,
 }
 
 pub struct Binding {
@@ -484,6 +485,9 @@ pub fn snapshot(
     });
     for condition in interaction.global_filters.iter().chain(page_conditions) {
         work.tick()?;
+        if condition.inert {
+            continue;
+        }
         if condition.scope == "visual" && condition.target_visual_ids.is_empty() {
             return Err(value_error(
                 "visual filter requires explicit target visual ids",

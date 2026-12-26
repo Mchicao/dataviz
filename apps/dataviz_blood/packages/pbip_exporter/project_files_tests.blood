@@ -1,0 +1,144 @@
+namespace dv.pbip_exporter
+
+priv fn call_json(name: str, children: Vec<str>) -> str {
+    "{\"kind\":\"func\",\"name\":\"$name\",\"children\":[${std.text.join(children, ",")}]}"
+}
+
+priv fn text_field_json(name: str) -> str {
+    "{\"kind\":\"field_ref\",\"name\":\"$name\",\"entity\":\"T\",\"data_type\":\"string\"}"
+}
+
+priv fn literal_json(value: str) -> str { "{\"kind\":\"literal\",\"value\":$value}" }
+
+priv fn part_json(start: str, length: str) -> str {
+    call_json("substring", [text_field_json("s"), start.clone(), literal_json(length)])
+}
+
+priv fn tail_json(length: str) -> str {
+    let size = call_json("length", [text_field_json("s")])
+    part_json("{\"kind\":\"binary\",\"op\":\"sub\",\"children\":[$size,${literal_json(length)}]}", length)
+}
+
+priv fn equal_json(left: str, value: str) -> str {
+    "{\"kind\":\"binary\",\"op\":\"eq\",\"children\":[$left,${literal_json(value)}]}"
+}
+
+priv fn search_json(pattern: str) -> str { call_json("contains", [text_field_json("s"), pattern.clone()]) }
+
+priv fn project_output(model: str, datasets: str, extra: str) -> std.json.Value {
+    let request = "{\"protocol\":\"dataviz.pbip_export.v1\",\"operation\":\"build_project\",\"model\":$model,\"datasets\":$datasets$extra}"
+    let output = run(request).to_str() catch { std.Malformed { .. } => "" }
+    let reader = Reader {}
+    reader.any(output) catch { Fault { .. } => .Null }
+}
+
+priv fn project_files(model: str, datasets: str, extra: str) -> Vec<std.json.Value> {
+    values(any_value(project_output(model, datasets, extra), "project"), "files")
+}
+
+priv const NUMBER_TABLE: str = "{\"schema_version\":\"2.0.0\",\"name\":\"m\",\"entities\":[{\"name\":\"T\",\"fields\":[{\"name\":\"n\",\"data_type\":\"integer\"}]}]}"
+
+test "table tmdl keeps text positions and literal search" {
+    let cases: Vec<(str, str, str)> = [
+        ("Mid", part_json(literal_json("1"), "4"), "MID('T'[s], 2, 4)"),
+        ("MidRest", part_json(literal_json("2"), "1073741824"), "MID('T'[s], 3, 1073741824)"),
+        ("Left", part_json(literal_json("0"), "3"), "MID('T'[s], 1, 3)"),
+        ("StartsWith", equal_json(part_json(literal_json("0"), "2"), "\"ab\""), "(MID('T'[s], 1, 2) = \"ab\")"),
+        ("Right", tail_json("3"), "RIGHT('T'[s], 3)"),
+        ("RightPastTheText", tail_json("40"), "RIGHT('T'[s], 40)"),
+        ("EndsWith", equal_json(tail_json("2"), "\"ef\""), "(RIGHT('T'[s], 2) = \"ef\")"),
+        (
+            "Computed", part_json(call_json("length", [text_field_json("p")]), "2"),
+            "MID('T'[s], MAX(LEN('T'[p]), 0) + 1, MAX(2 + MIN(LEN('T'[p]), 0), 0))",
+        ),
+        ("Case", search_json(literal_json("\"Bos\"")), "CONTAINSSTRINGEXACT('T'[s], \"Bos\")"),
+        ("Star", search_json(literal_json("\"*\"")), "CONTAINSSTRINGEXACT('T'[s], \"*\")"),
+        ("Question", search_json(literal_json("\"a?~\"")), "CONTAINSSTRINGEXACT('T'[s], \"a?~\")"),
+        (
+            "Empty", search_json(literal_json("\"\"")),
+            "IF(ISBLANK('T'[s]) || ISBLANK(\"\"), FALSE(), LEN(\"\") = 0 || CONTAINSSTRINGEXACT('T'[s], \"\"))",
+        ),
+        (
+            "Missing", search_json(literal_json("null")),
+            "IF(ISBLANK('T'[s]) || ISBLANK(BLANK()), FALSE(), LEN(BLANK()) = 0 || CONTAINSSTRINGEXACT('T'[s], BLANK()))",
+        ),
+        (
+            "Column", search_json(text_field_json("p")),
+            "IF(ISBLANK('T'[s]) || ISBLANK('T'[p]), FALSE(), LEN('T'[p]) = 0 || CONTAINSSTRINGEXACT('T'[s], 'T'[p]))",
+        ),
+    ]
+    let fields: Vec<str> = ["{\"name\":\"s\",\"data_type\":\"string\"}", "{\"name\":\"p\",\"data_type\":\"string\"}"]
+    for (name, source, _) in cases {
+        fields.push("{\"name\":\"$name\",\"data_type\":\"string\",\"expression\":$source}")
+    }
+    let model = "{\"schema_version\":\"2.0.0\",\"name\":\"m\",\"entities\":[{\"name\":\"T\",\"fields\":[${std.text.join(fields, ",")}]}]}"
+    let datasets = "{\"T\":{\"name\":\"T\",\"columns\":[\"s\",\"p\"],\"rows\":[[\"abcdef\",\"a*\"]]}}"
+    let tables = [
+        text(file, "content", "") for file in project_files(model, datasets, "")
+        if text(file, "relative_path", "") == "m.SemanticModel/definition/tables/T.tmdl"
+    ]
+    assert tables.len() == 1
+    let lines = tables[0].split("\n")
+    for (name, _, expected) in cases {
+        let declaration = "\tcolumn '$name' = $expected"
+        assert lines.any(|line| line == declaration)
+    }
+}
+
+test "tables with colliding file names keep their own files" {
+    let expected: Vec<(str, str)> = [
+        ("Orders (1)", "Orders_1"), ("orders 1", "orders_1_3"), ("Orders-1", "Orders_1_4"), ("ORDERS_1_2", "ORDERS_1_2"),
+        ("\u{e9}\u{e9}", "bi_bridge_project"), ("\u{65e5}\u{672c}", "bi_bridge_project_2"), ("Plain", "Plain"),
+    ]
+    let entities: Vec<str> = []
+    let datasets: Vec<str> = []
+    for (name, _) in expected {
+        entities.push("{\"name\":\"$name\",\"fields\":[{\"name\":\"n\",\"data_type\":\"integer\"}]}")
+        datasets.push("\"$name\":{\"name\":\"$name\",\"columns\":[\"n\"],\"rows\":[[1]]}")
+    }
+    let model = "{\"schema_version\":\"2.0.0\",\"name\":\"m\",\"entities\":[${std.text.join(entities, ",")}]}"
+    let tables = [
+        file.clone() for file in project_files(model, "{${std.text.join(datasets, ",")}}", "")
+        if text(file, "relative_path", "").contains("/definition/tables/")
+    ]
+    assert tables.len() == expected.len()
+    let i: u64 = 0
+    for (name, stem) in expected {
+        assert text(tables[i], "relative_path", "") == "m.SemanticModel/definition/tables/$stem.tmdl"
+        assert text(tables[i], "content", "").starts_with("table '$name'\n")
+        i += 1
+    }
+}
+
+test "a table declared twice is still refused" {
+    let entity = "{\"name\":\"_Parameter_P\",\"fields\":[{\"name\":\"n\",\"data_type\":\"integer\"}]}"
+    let parameter = "{\"name\":\"P\",\"data_type\":\"string\",\"default_value\":\"x\"}"
+    let model = "{\"schema_version\":\"2.0.0\",\"name\":\"m\",\"entities\":[$entity],\"parameters\":[$parameter]}"
+    let datasets = "{\"_Parameter_P\":{\"name\":\"_Parameter_P\",\"columns\":[\"n\"],\"rows\":[[1]]}}"
+    assert text(project_output(model, datasets, ""), "message", "").contains("rutas PBIPFile duplicadas")
+}
+
+test "visuals that cannot be exported explain themselves" {
+    let missing = "This visual was not exported because the model has none of its fields. Add it again in Power BI."
+    let unknown = "This visual was not exported because its type cannot be converted to Power BI. Add it again in Power BI."
+    let cases: Vec<(str, str, str)> = [
+        ("bar", "", "Untitled visual\n$missing"), ("bar", "Sales", "Sales\n$missing"),
+        ("hologram", "", "Untitled visual\n$unknown"), ("hologram", "Sales", "Sales\n$unknown"),
+    ]
+    let datasets = "{\"T\":{\"name\":\"T\",\"columns\":[\"n\"],\"rows\":[[1]]}}"
+    for (intent, title, expected) in cases {
+        let visual = "{\"visual_id\":\"v\",\"intent\":\"$intent\",\"title\":\"$title\"}"
+        let pages = "[{\"page_id\":\"p\",\"name\":\"Page\",\"visuals\":[$visual]}]"
+        let extra = ",\"presentation\":{\"schema_version\":\"1.0.0\",\"pages\":$pages}"
+        let shown = [
+            text(file, "content", "") for file in project_files(NUMBER_TABLE, datasets, extra)
+            if text(file, "relative_path", "").ends_with("/visual.json")
+        ]
+        assert shown.len() == 1
+        let reader = Reader {}
+        let document = reader.any(shown[0]) catch { Fault { .. } => .Null }
+        let general = values(any_value(any_value(document, "visual"), "objects"), "general")
+        let paragraphs = values(any_value(general[0], "properties"), "paragraphs")
+        assert text(values(paragraphs[0], "textRuns")[0], "value", "") == expected
+    }
+}

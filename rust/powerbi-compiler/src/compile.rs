@@ -1,4 +1,7 @@
-use crate::filters::{native_filter_semantics, normalize_queryref, unapplied_filter_card};
+use crate::filters::{
+    aggregate_wrapper, native_filter_semantics, normalize_queryref, queryref_column,
+    unapplied_filter_card,
+};
 use crate::py::{
     Fail, NULL, Res, Tables, Work, as_float, ci_get, float_value, int_value, py_eq, py_str, reject,
     strip, trunc_int_text, truthy, type_name, value_error,
@@ -769,6 +772,7 @@ struct SortKey {
 
 #[derive(Clone)]
 struct PresBinding {
+    slot: usize,
     binding_id: String,
     field_name: String,
     role: &'static str,
@@ -1258,7 +1262,28 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn legacy_projections(&self, node: &Node) -> Vec<(String, String)> {
+    fn aggregated_projection(
+        &self,
+        reference: &str,
+        declared: Option<&'static str>,
+    ) -> Res<Option<(String, Option<&'static str>)>> {
+        let Some((wrapper, body)) = aggregate_wrapper(reference, self.tables)? else {
+            return Ok(None);
+        };
+        let aggregate = Some(declared.unwrap_or(wrapper));
+        if let Some((entity, name)) = queryref_column(body)
+            && self.measures.get(name.as_str()) != Some(&entity.as_str())
+            && let Ok(token) = self.tokens.resolve(&entity, &name, true)
+        {
+            return Ok(Some((format!("field:{token}"), aggregate)));
+        }
+        Ok(self
+            .resolve_projection_ref(&normalize_queryref(reference, self.tables)?)
+            .filter(|resolved| resolved.starts_with("field:"))
+            .map(|resolved| (resolved, aggregate)))
+    }
+
+    fn legacy_projections(&self, node: &Node) -> Vec<PbirBinding> {
         let mut pairs = Vec::new();
         let Some(Value::Object(projections)) = &node.projections else {
             return pairs;
@@ -1280,7 +1305,12 @@ impl<'a> Compiler<'a> {
                 if let Value::String(text) = reference
                     && !strip(text).is_empty()
                 {
-                    pairs.push((role.clone(), text.clone()));
+                    let declared = item.get("aggregation").and_then(|value| {
+                        ["sum", "avg", "count_distinct", "min", "max", "count"]
+                            .into_iter()
+                            .find(|op| value == *op)
+                    });
+                    pairs.push((role.clone(), text.clone(), declared));
                 }
             }
         }
@@ -1369,11 +1399,7 @@ impl<'a> Compiler<'a> {
         let is_physical = physical.is_some();
         let pairs = match physical {
             Some(pairs) => pairs,
-            None => self
-                .legacy_projections(node)
-                .into_iter()
-                .map(|(role, reference)| (role, reference, None))
-                .collect(),
+            None => self.legacy_projections(node),
         };
         for (role, reference, aggregate) in pairs {
             let role_name = self.tables.lower(&role)?;
@@ -1385,12 +1411,15 @@ impl<'a> Compiler<'a> {
                 ));
                 continue;
             };
-            let resolved = if !is_physical {
-                self.resolve_projection_ref(&normalize_queryref(&reference, self.tables)?)
+            let resolved = if is_physical {
+                Some((reference.clone(), aggregate))
+            } else if let Some(found) = self.aggregated_projection(&reference, aggregate)? {
+                Some(found)
             } else {
-                Some(reference.clone())
+                self.resolve_projection_ref(&normalize_queryref(&reference, self.tables)?)
+                    .map(|resolved| (resolved, None))
             };
-            let Some(resolved) = resolved else {
+            let Some((resolved, aggregate)) = resolved else {
                 self.notes.push(format!(
                     "{label}: projection {} -> {} not resolvable against model; skipped",
                     self.tables.repr(&role),
@@ -1633,6 +1662,7 @@ impl<'a> Compiler<'a> {
             bindings.push((
                 priority,
                 PresBinding {
+                    slot: index,
                     binding_id,
                     field_name: field_name.to_owned(),
                     role: field_role,
@@ -1904,6 +1934,7 @@ impl<'a> Compiler<'a> {
                 scope,
                 target_visual_ids: target_visual_ids.clone(),
                 interactive,
+                inert: false,
             });
         }
         Ok(Some(conditions))
@@ -2414,8 +2445,17 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                     "{visual_name}: the color saturation value is shown in the tooltip"
                 ));
             }
+            let mut order: Vec<usize> = presentation
+                .bindings
+                .iter()
+                .map(|binding| binding.slot)
+                .collect();
+            let placed: HashSet<usize> = order.iter().copied().collect();
+            order.extend((0..spec.roles.len()).filter(|slot| !placed.contains(slot)));
             let mut first = HashMap::new();
-            for ((_, reference), op) in spec.roles.iter_mut().zip(aggregates) {
+            for slot in order {
+                let op = aggregates.get(slot).copied().flatten();
+                let reference = &mut spec.roles[slot].1;
                 if *first.entry(reference.clone()).or_insert(op) != op {
                     reference.push_str("__");
                     reference.push_str(op.unwrap_or("value"));
@@ -2628,6 +2668,13 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                 })
                 .flat_map(|rule| rule.targets.iter().cloned())
                 .collect();
+            let reaches_nothing = filter_targets.is_empty()
+                && page_visual_names.iter().all(|name| {
+                    name == visual_name
+                        || explicit
+                            .iter()
+                            .any(|rule| rule.source == *visual_name && rule.targets.contains(name))
+                });
             for filter_index in filter_nodes {
                 subtree_filters.insert(filter_index);
                 let filter_node = compiler.node(filter_index);
@@ -2653,7 +2700,12 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                     )?
                 };
                 match lowered {
-                    Some(lowered) => conditions.extend(lowered),
+                    Some(mut lowered) => {
+                        for condition in &mut lowered {
+                            condition.inert = selection && reaches_nothing;
+                        }
+                        conditions.extend(lowered);
+                    }
                     None => {
                         let reason = "visual filter has no exact query translation";
                         if selection {
