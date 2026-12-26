@@ -41,15 +41,6 @@ pub struct SourceNode {
     pub children: Vec<SourceNode>,
 }
 
-impl SourceNode {
-    pub fn validate(&self) -> Result<(), String> {
-        if self.node_id.is_empty() {
-            return Err("node_id must be a non-empty string".to_owned());
-        }
-        Ok(())
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceAst {
     pub schema_version: String,
@@ -60,36 +51,6 @@ pub struct SourceAst {
     pub provenance: Option<Value>,
     #[serde(default)]
     pub metadata: BTreeMap<String, Value>,
-}
-
-impl SourceAst {
-    pub fn from_json(text: &str) -> Result<Self, String> {
-        let ast: Self =
-            serde_json::from_str(text).map_err(|err| format!("Invalid SourceAST JSON: {err}"))?;
-        ast.validate()?;
-        Ok(ast)
-    }
-
-    pub fn validate(&self) -> Result<(), String> {
-        if self.schema_version != SOURCE_AST_SCHEMA_VERSION {
-            return Err(format!(
-                "Incompatible schema_version: expected '{}', got '{}'",
-                SOURCE_AST_SCHEMA_VERSION, self.schema_version
-            ));
-        }
-        let mut seen = std::collections::HashSet::new();
-        let mut stack = vec![&self.root];
-        while let Some(node) = stack.pop() {
-            node.validate()?;
-            if !seen.insert(node.node_id.as_str()) {
-                return Err(format!("Duplicate node_id detected: '{}'", node.node_id));
-            }
-            for child in &node.children {
-                stack.push(child);
-            }
-        }
-        Ok(())
-    }
 }
 
 #[derive(Debug, Clone)]

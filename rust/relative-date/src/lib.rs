@@ -189,20 +189,6 @@ pub enum Rejection {
     Clauses,
 }
 
-impl Rejection {
-    pub fn code(self) -> &'static str {
-        match self {
-            Self::ModelRequired => "model_required",
-            Self::UnknownField => "unknown_field",
-            Self::AnchorType => "anchor_type",
-            Self::TooMany => "too_many",
-            Self::Invalid => "invalid_values",
-            Self::OutOfRange => "out_of_range",
-            Self::Clauses => "clauses",
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Field<'a> {
     pub entity: &'a str,

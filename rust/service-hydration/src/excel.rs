@@ -19,11 +19,6 @@ use crate::excel_tables::{
 use crate::model::write_parquet_batches;
 use crate::table::{ColumnData, TypedTable};
 
-pub use crate::excel_tables::{
-    HyperExport, export_excel_table, list_excel_sheet_names, load_excel_sheets,
-    normalized_table_name,
-};
-
 const DEFAULT_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const NULL_TYPE_LOOKAHEAD_ROWS: usize = 2048;
 
@@ -366,7 +361,7 @@ impl LocalExcelConnector {
             .min(self.batch_size.saturating_add(NULL_TYPE_LOOKAHEAD_ROWS));
         let col_kinds: Vec<InferredKind> = positions
             .iter()
-            .map(|&pos| infer_column_kind(&effective_rows[..sample_end], pos, false))
+            .map(|&pos| infer_column_kind(&effective_rows[..sample_end], pos))
             .collect();
 
         let schema_table_cols = col_kinds
@@ -388,12 +383,6 @@ impl LocalExcelConnector {
                 .is_some_and(|max_s| start.elapsed().as_secs_f64() >= max_s)
             {
                 stopped_reason = "time_limit";
-                break;
-            }
-            if let Some(max_r) = active_limits.max_rows
-                && emitted >= max_r
-            {
-                stopped_reason = "row_limit";
                 break;
             }
             let remaining = active_limits.max_rows.map_or(self.batch_size, |max_r| {
@@ -466,21 +455,7 @@ pub fn normalize_headers(header_row: Option<&[Data]>) -> Result<Vec<String>, Exc
     let mut columns = Vec::with_capacity(row.len());
     let mut seen = BTreeSet::new();
     for (index, cell) in row.iter().enumerate() {
-        let raw = match cell {
-            Data::Empty => {
-                return Err(ExcelConnectorError::new(format!(
-                    "empty header at column {}; headers are required",
-                    index + 1
-                )));
-            }
-            Data::String(s) if strip(s).is_empty() => {
-                return Err(ExcelConnectorError::new(format!(
-                    "empty header at column {}; headers are required",
-                    index + 1
-                )));
-            }
-            other => cell_to_display_string(other),
-        };
+        let raw = cell_to_display_string(cell);
         let name = strip(&raw).to_owned();
         if name.is_empty() {
             return Err(ExcelConnectorError::new(format!(

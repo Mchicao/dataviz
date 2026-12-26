@@ -124,8 +124,12 @@ impl<'a, 'i> Files<'a, 'i> {
         let member = match attr(connection, "class") {
             "textscan" => {
                 let shown = table.rsplit(['\\', '/']).next()?;
-                let file = match filename.replace('.', "#") == shown {
-                    true => filename.to_owned(),
+                let (directory, name) = match attr(connection, "directory") {
+                    "" => filename.rsplit_once(['\\', '/']).unwrap_or(("", filename)),
+                    directory => (directory, filename),
+                };
+                let file = match name.replace('.', "#") == shown {
+                    true => name.to_owned(),
                     false => shown.replace('#', "."),
                 };
                 let format = |name: &str| declared.map_or("", |node| attr(node, name));
@@ -138,7 +142,7 @@ impl<'a, 'i> Files<'a, 'i> {
                     "locale": format("locale"),
                     "header": format("header") != "no",
                 });
-                match attr(connection, "directory") {
+                match directory {
                     "" => file,
                     directory => format!("{directory}/{file}"),
                 }
@@ -399,6 +403,12 @@ fn relates_tables(datasource: Node<'_, '_>) -> bool {
         })
 }
 
+fn reads_text(datasource: Node<'_, '_>) -> bool {
+    children(datasource, "connection")
+        .flat_map(|connection| connection.descendants())
+        .any(|node| node.has_tag_name("connection") && attr(node, "class") == "textscan")
+}
+
 pub(crate) fn datasource_nodes<'a, 'i>(
     document: &'a Document<'i>,
 ) -> impl Iterator<Item = Node<'a, 'i>> {
@@ -470,7 +480,8 @@ pub(crate) fn attach(workbook: &str, root: &Path, source_ast: &mut SourceAst) {
         let is_complete = listed.len() == 1
             && !readable.is_empty()
             && !is_unsupported
-            && !relates_tables(datasource);
+            && !relates_tables(datasource)
+            && !reads_text(datasource);
         if has_extract || is_complete {
             continue;
         }
@@ -716,6 +727,53 @@ mod tests {
             .collect();
         assert_eq!(formulas, ["1", "COUNT([Id (two)])"]);
         assert!(!ast.root.children[5].attributes.contains_key("federation"));
+    }
+
+    #[test]
+    fn one_packaged_text_file_keeps_its_format() {
+        let workbook = r#"<workbook><datasources>
+          <datasource name='text'><connection class='federated'><named-connections>
+            <named-connection name='t'><connection class='textscan' directory='' filename='Data/a.b.csv'/></named-connection></named-connections>
+            <relation connection='t' name='a.b.csv' table='[a#b#csv]' type='table'><columns character-set='windows-1252' header='no' locale='de_DE' separator=';'><column name='Day' datatype='date'/></columns></relation>
+          </connection></datasource>
+          <datasource name='book'><connection class='federated'><named-connections>
+            <named-connection name='x'><connection class='excel-direct' filename='Data/wide.xlsx'/></named-connection></named-connections>
+            <relation connection='x' name='Data' table='[Data$]' type='table'/>
+          </connection></datasource>
+        </datasources></workbook>"#;
+        let (root, mut ast) = packaged();
+        ast.root.children = vec![
+            node("text", &["Data/a.b.csv"]),
+            node("book", &["Data/wide.xlsx"]),
+        ];
+        for (at, name) in ["a.b.csv", "Data"].into_iter().enumerate() {
+            ast.root.children[at]
+                .attributes
+                .insert("federation".into(), json!({"kind": "table", "name": name}));
+        }
+        attach(workbook, root.path(), &mut ast);
+        let [text, book] = ast.root.children.as_slice() else {
+            panic!("two data sources");
+        };
+        assert_eq!(
+            text.attributes["federation"],
+            json!({
+                "kind": "files",
+                "tables": [{"name": "a.b.csv", "parts": [{
+                    "name": "a.b.csv",
+                    "columns": [["Day", "date"]],
+                    "text": {"separator": ";", "charset": "windows-1252", "locale": "de_DE", "header": false},
+                    "file": "Data/a.b.csv",
+                }]}],
+                "root": {"kind": "table", "name": "a.b.csv"},
+                "lookups": [],
+            })
+        );
+        assert_eq!(text.attributes["packaged_files"], json!(["Data/a.b.csv"]));
+        assert_eq!(
+            book.attributes["federation"],
+            json!({"kind": "table", "name": "Data"})
+        );
     }
 
     #[test]

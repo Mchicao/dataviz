@@ -13,7 +13,7 @@ use chrono::NaiveDate;
 use dataviz_service_hydration::{
     HyperConfig, MaterializeOptions, MaterializedDataset, NodeKind, SOURCE_AST_SCHEMA_VERSION,
     SourceAst, SourceNode, TableauPackage, export_hyper_table, export_hyper_table_to_parquet,
-    materialize_tableau_datasets, tableau_serving_mode,
+    materialize_tableau_datasets,
 };
 use hyperdb_api::{Connection, CreateMode, HyperProcess, Parameters};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -203,12 +203,6 @@ fn superstore_totals(spill_above: usize) {
     options.spill_above = spill_above;
 
     let datasets = materialize_tableau_datasets(&ast, &pkg, &options).expect("materialize");
-    let materialized_names: BTreeSet<String> = datasets.keys().cloned().collect();
-    assert_eq!(
-        tableau_serving_mode(&ast, Some(&materialized_names)),
-        "extract"
-    );
-
     let ds = &datasets["Sample - Superstore"];
     assert_eq!(ds.row_count, 9994);
     assert_eq!(ds.schema.len(), 22);
@@ -505,6 +499,25 @@ fn unusual_types_are_stored_and_binary_columns_are_left_out() {
             .expect("moment");
         assert_eq!((zoned.value(0), zoned.is_null(1)), (1_000_000, true));
     }
+}
+
+#[test]
+#[ignore = "requires hyperd"]
+fn an_empty_extract_keeps_its_types() {
+    let temp = TempDir::new().expect("temp dir");
+    create_extract(
+        &temp.path().join("kinds.hyper"),
+        temp.path(),
+        &["CREATE TABLE \"Kinds\" (\"id\" BIGINT, \"price\" NUMERIC(18, 2))"],
+    );
+    let (dataset, rows) = materialized(temp.path(), usize::MAX);
+    assert_eq!((dataset.row_count, rows.num_rows()), (0, 0));
+    let types: Vec<_> = dataset
+        .schema
+        .iter()
+        .map(|column| (column.name.as_str(), column.data_type.as_str()))
+        .collect();
+    assert_eq!(types, [("id", "int64"), ("price", "decimal(18,2)")]);
 }
 
 #[test]

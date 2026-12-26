@@ -1,6 +1,7 @@
-use crate::dax::{self, Expr, ExprVal, MAX_FORMULA_BYTES, MAX_SCALAR_BYTES, normalize_int_str};
+use crate::dax::{self, Expr, ExprVal, MAX_FORMULA_BYTES, MAX_SCALAR_BYTES};
 use crate::py::{Fail, Res, Tables, Work, dax_error, py_str, reject, strip, truthy, value_error};
 use crate::request::{AstNode, Request};
+use num_bigint::BigInt;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 
@@ -94,137 +95,6 @@ fn expression_text(node: &AstNode) -> String {
     }
 }
 
-fn cmp_abs_digits(a: &str, b: &str) -> std::cmp::Ordering {
-    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
-}
-
-fn add_abs_digits(a: &str, b: &str) -> String {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    let mut i = ab.len();
-    let mut j = bb.len();
-    let mut carry = 0u8;
-    let mut rev = Vec::with_capacity(ab.len().max(bb.len()) + 1);
-    while i > 0 || j > 0 || carry > 0 {
-        let da = if i > 0 {
-            i -= 1;
-            ab[i] - b'0'
-        } else {
-            0
-        };
-        let db = if j > 0 {
-            j -= 1;
-            bb[j] - b'0'
-        } else {
-            0
-        };
-        let sum = da + db + carry;
-        rev.push(b'0' + (sum % 10));
-        carry = sum / 10;
-    }
-    rev.reverse();
-    String::from_utf8(rev).unwrap_or_else(|_| "0".to_owned())
-}
-
-fn sub_abs_digits(a: &str, b: &str) -> String {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    let mut i = ab.len();
-    let mut j = bb.len();
-    let mut borrow = 0i8;
-    let mut rev = Vec::with_capacity(ab.len());
-    while i > 0 {
-        i -= 1;
-        let da = (ab[i] - b'0') as i8 - borrow;
-        let db = if j > 0 {
-            j -= 1;
-            (bb[j] - b'0') as i8
-        } else {
-            0
-        };
-        let mut diff = da - db;
-        if diff < 0 {
-            diff += 10;
-            borrow = 1;
-        } else {
-            borrow = 0;
-        }
-        rev.push(b'0' + (diff as u8));
-    }
-    rev.reverse();
-    let raw = String::from_utf8(rev).unwrap_or_else(|_| "0".to_owned());
-    let trimmed = raw.trim_start_matches('0');
-    if trimmed.is_empty() {
-        "0".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
-fn mul_abs_digits(a: &str, b: &str) -> String {
-    if a == "0" || b == "0" {
-        return "0".to_owned();
-    }
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    let mut acc = vec![0u32; ab.len() + bb.len()];
-    for (i, &ca) in ab.iter().enumerate().rev() {
-        let da = (ca - b'0') as u32;
-        for (j, &cb) in bb.iter().enumerate().rev() {
-            let db = (cb - b'0') as u32;
-            let p = da * db + acc[i + j + 1];
-            acc[i + j + 1] = p % 10;
-            acc[i + j] += p / 10;
-        }
-    }
-    let mut out = String::with_capacity(acc.len());
-    for d in acc {
-        if !(out.is_empty() && d == 0) {
-            out.push((b'0' + d as u8) as char);
-        }
-    }
-    if out.is_empty() { "0".to_owned() } else { out }
-}
-
-fn bigint_op(op: &str, left: &str, right: &str) -> Option<String> {
-    let (lneg, ldigits) = if let Some(rest) = left.strip_prefix('-') {
-        (true, rest)
-    } else {
-        (false, left)
-    };
-    let (rneg, rdigits) = if let Some(rest) = right.strip_prefix('-') {
-        (true, rest)
-    } else {
-        (false, right)
-    };
-    let (neg, digits) = match op {
-        "add" | "sub" => {
-            let eff_rneg = if op == "sub" { !rneg } else { rneg };
-            if lneg == eff_rneg {
-                (lneg, add_abs_digits(ldigits, rdigits))
-            } else {
-                match cmp_abs_digits(ldigits, rdigits) {
-                    std::cmp::Ordering::Equal => (false, "0".to_owned()),
-                    std::cmp::Ordering::Greater => (lneg, sub_abs_digits(ldigits, rdigits)),
-                    std::cmp::Ordering::Less => (eff_rneg, sub_abs_digits(rdigits, ldigits)),
-                }
-            }
-        }
-        "mul" => {
-            let digits = mul_abs_digits(ldigits, rdigits);
-            let neg = digits != "0" && (lneg ^ rneg);
-            (neg, digits)
-        }
-        _ => return None,
-    };
-    let formatted = if neg && digits != "0" {
-        format!("-{digits}")
-    } else {
-        digits
-    };
-    normalize_int_str(&formatted)
-}
-
 fn validate_folded_binary(op: &str, left: &ExprVal, right: &ExprVal) -> Res<()> {
     match (left, right, op) {
         (ExprVal::Str(a), ExprVal::Str(b), "concat") => {
@@ -234,10 +104,15 @@ fn validate_folded_binary(op: &str, left: &ExprVal, right: &ExprVal) -> Res<()> 
             Ok(())
         }
         (ExprVal::Int(a), ExprVal::Int(b), "add" | "sub" | "mul") => {
-            let Some(folded) = bigint_op(op, a, b) else {
+            let (Ok(a), Ok(b)) = (a.parse::<BigInt>(), b.parse::<BigInt>()) else {
                 return Err(dax_error("calculated_column_semantics_unavailable"));
             };
-            if folded.len() > 256 {
+            let folded = match op {
+                "add" => a + b,
+                "sub" => a - b,
+                _ => a * b,
+            };
+            if folded.to_string().len() > 256 {
                 return Err(dax_error("calculated_column_semantics_unavailable"));
             }
             Ok(())
@@ -1300,11 +1175,6 @@ pub fn compile(req: &Request, work: &mut Work) -> Res<(Value, Vec<String>)> {
     check_unique(
         "entity",
         entities.iter().map(|e| e.name.as_str()),
-        &req.tables,
-    )?;
-    check_unique(
-        "metric",
-        metrics.iter().map(|m| m.name.as_str()),
         &req.tables,
     )?;
     check_unique(

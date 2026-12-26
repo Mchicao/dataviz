@@ -273,11 +273,7 @@ fn infer_pandas_kind(rows: &[&[Data]], col_idx: usize) -> InferredKind {
     InferredKind::Utf8
 }
 
-pub(crate) fn infer_column_kind(
-    rows: &[&[Data]],
-    col_idx: usize,
-    errors_as_null: bool,
-) -> InferredKind {
+pub(crate) fn infer_column_kind(rows: &[&[Data]], col_idx: usize) -> InferredKind {
     let mut has_bool = false;
     let mut has_num = false;
     let mut all_int = true;
@@ -290,8 +286,6 @@ pub(crate) fn infer_column_kind(
         };
         match cell {
             Data::Empty => {}
-            Data::Error(_) if errors_as_null => {}
-            Data::Error(_) => has_str = true,
             Data::Bool(_) => has_bool = true,
             Data::Int(_) => has_num = true,
             Data::Float(v) => {
@@ -310,7 +304,7 @@ pub(crate) fn infer_column_kind(
                     has_str = true;
                 }
             }
-            Data::DurationIso(_) | Data::String(_) => has_str = true,
+            Data::DurationIso(_) | Data::String(_) | Data::Error(_) => has_str = true,
         }
     }
 

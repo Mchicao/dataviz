@@ -879,6 +879,17 @@ fn stored_type(source: &DataType) -> DataType {
     }
 }
 
+fn decimal_type(type_name: &str) -> Option<DataType> {
+    let digits = type_name.strip_prefix("numeric(")?.strip_suffix(')')?;
+    let (precision, scale) = digits.split_once(',')?;
+    let precision: u8 = precision.trim().parse().ok()?;
+    let scale: u8 = scale.trim().parse().ok()?;
+    if !(1..=38).contains(&precision) || scale > precision {
+        return None;
+    }
+    Some(DataType::Decimal128(precision, i8::try_from(scale).ok()?))
+}
+
 fn sql_type_name_to_arrow(type_name: &str) -> DataType {
     let lower = type_name.to_ascii_lowercase();
     if lower.contains("bool") {
@@ -903,6 +914,8 @@ fn sql_type_name_to_arrow(type_name: &str) -> DataType {
         DataType::Timestamp(TimeUnit::Microsecond, None)
     } else if lower.contains("bytea") {
         DataType::Binary
+    } else if let Some(decimal) = decimal_type(&lower) {
+        decimal
     } else {
         DataType::Utf8
     }
@@ -945,6 +958,39 @@ mod tests {
                 " WHERE r >= 1572864",
             ]
         );
+    }
+
+    #[test]
+    fn an_empty_extract_keeps_its_decimal_columns() {
+        let headers = ["Price", "Total", "Name"].map(ToOwned::to_owned);
+        let definitions = [
+            ColumnDefinition::new("Price", "NUMERIC(18, 2)", true),
+            ColumnDefinition::new("Total", "NUMERIC(38, 0)", false),
+            ColumnDefinition::new("Name", "TEXT", true),
+        ];
+        let (schema, batches) = rename_batches(Vec::new(), &headers, &definitions).unwrap();
+        assert!(batches.is_empty());
+        let types: Vec<_> = schema
+            .fields()
+            .iter()
+            .map(|field| (field.data_type().clone(), field.is_nullable()))
+            .collect();
+        assert_eq!(
+            types,
+            [
+                (DataType::Decimal128(18, 2), true),
+                (DataType::Decimal128(38, 0), false),
+                (DataType::Utf8, true),
+            ]
+        );
+        for name in [
+            "NUMERIC",
+            "NUMERIC(0, 0)",
+            "NUMERIC(39, 2)",
+            "NUMERIC(2, 3)",
+        ] {
+            assert_eq!(sql_type_name_to_arrow(name), DataType::Utf8);
+        }
     }
 
     #[test]

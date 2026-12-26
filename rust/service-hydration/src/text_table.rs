@@ -35,9 +35,11 @@ pub(crate) struct TextFormat {
 fn decoded(bytes: &[u8], charset: &str) -> Result<String, PackagedDataError> {
     let malformed = || PackagedDataError::new("A packaged text file does not match its encoding");
     let wide = |bytes: &[u8], is_big: bool| {
-        let units: Vec<u16> = bytes
-            .as_chunks::<2>()
-            .0
+        let (pairs, rest) = bytes.as_chunks::<2>();
+        if !rest.is_empty() {
+            return Err(malformed());
+        }
+        let units: Vec<u16> = pairs
             .iter()
             .map(|pair| match is_big {
                 true => u16::from_be_bytes(*pair),
@@ -340,6 +342,15 @@ mod tests {
         );
         assert_eq!(decoded(b"a\0b\0", "UTF-16LE").unwrap(), "ab");
         assert_eq!(decoded(b"\xff\xfea\0", "UTF-8").unwrap(), "a");
+        assert_eq!(decoded(b"\xfe\xff\0a", "UTF-8").unwrap(), "a");
+        for (cut, charset) in [
+            (&b"a\0b"[..], "UTF-16LE"),
+            (&b"\0a\0"[..], "UTF-16BE"),
+            (&b"\xff\xfea\0b"[..], "UTF-8"),
+            (&b"\xfe\xff\0a\0"[..], "UTF-8"),
+        ] {
+            assert!(decoded(cut, charset).is_err());
+        }
         assert!(decoded(b"a\xe9", "UTF-8").is_err());
         assert!(decoded(b"a", "Shift_JIS").is_err());
     }

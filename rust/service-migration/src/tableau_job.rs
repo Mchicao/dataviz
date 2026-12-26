@@ -1627,6 +1627,11 @@ mod tests {
         );
         let live = document(vec![datasource("Warehouse", json!({}))]);
         assert_eq!(tableau_serving_mode(&live, &materialized(&[])), "live");
+        let mut mixed = source;
+        mixed.root.children.extend(live.root.children);
+        let mode = |names: &[&str]| tableau_serving_mode(&mixed, &materialized(names));
+        assert_eq!(mode(&["Sales", "Returns"]), "mixed");
+        assert_eq!(mode(&["Sales"]), "partial");
     }
 
     #[test]

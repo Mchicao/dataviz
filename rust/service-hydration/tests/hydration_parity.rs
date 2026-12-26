@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use arrow_array::array::{
@@ -13,87 +14,14 @@ use dataviz_service_hydration::{
     PackagedErrorKind, SOURCE_AST_SCHEMA_VERSION, SourceAst, SourceNode, TableauPackage,
     TypedTable, export_excel_table, federate_tables, generate_csv_m_expression, hyper_relation_sql,
     hyper_type_to_m, load_excel_sheets, logical_aliases, materialize_tableau_datasets,
-    parse_hyper_bindings, parse_hyper_lookup_keys, select_member, tableau_serving_mode,
+    parse_hyper_bindings, parse_hyper_lookup_keys, select_member,
 };
 use hyperdb_api::TableName;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
-
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            if crc & 1 != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-        }
-    }
-    !crc
-}
-
-fn write_stored_zip(path: &Path, entries: &[(&str, &[u8])]) {
-    let mut archive = Vec::new();
-    let mut central = Vec::new();
-
-    for (name, data) in entries {
-        let name_bytes = name.as_bytes();
-        let checksum = crc32(data);
-        let size = data.len() as u32;
-        let offset = archive.len() as u32;
-
-        archive.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-        archive.extend_from_slice(&20u16.to_le_bytes());
-        archive.extend_from_slice(&0u16.to_le_bytes());
-        archive.extend_from_slice(&0u16.to_le_bytes());
-        archive.extend_from_slice(&0u16.to_le_bytes());
-        archive.extend_from_slice(&0u16.to_le_bytes());
-        archive.extend_from_slice(&checksum.to_le_bytes());
-        archive.extend_from_slice(&size.to_le_bytes());
-        archive.extend_from_slice(&size.to_le_bytes());
-        archive.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-        archive.extend_from_slice(&0u16.to_le_bytes());
-        archive.extend_from_slice(name_bytes);
-        archive.extend_from_slice(data);
-
-        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-        central.extend_from_slice(&20u16.to_le_bytes());
-        central.extend_from_slice(&20u16.to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes());
-        central.extend_from_slice(&checksum.to_le_bytes());
-        central.extend_from_slice(&size.to_le_bytes());
-        central.extend_from_slice(&size.to_le_bytes());
-        central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes());
-        central.extend_from_slice(&0u32.to_le_bytes());
-        central.extend_from_slice(&offset.to_le_bytes());
-        central.extend_from_slice(name_bytes);
-    }
-
-    let cd_offset = archive.len() as u32;
-    let cd_size = central.len() as u32;
-    let count = entries.len() as u16;
-    archive.extend_from_slice(&central);
-    archive.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-    archive.extend_from_slice(&0u16.to_le_bytes());
-    archive.extend_from_slice(&0u16.to_le_bytes());
-    archive.extend_from_slice(&count.to_le_bytes());
-    archive.extend_from_slice(&count.to_le_bytes());
-    archive.extend_from_slice(&cd_size.to_le_bytes());
-    archive.extend_from_slice(&cd_offset.to_le_bytes());
-    archive.extend_from_slice(&0u16.to_le_bytes());
-
-    std::fs::write(path, archive).expect("write zip");
-}
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
 
 fn write_minimal_xlsx(path: &Path, sheets: &[(&str, &str)]) {
     let mut sheet_overrides = String::new();
@@ -143,11 +71,13 @@ fn write_minimal_xlsx(path: &Path, sheets: &[(&str, &str)]) {
     ));
     files.push(("xl/styles.xml".to_owned(), styles.as_bytes().to_vec()));
 
-    let refs: Vec<(&str, &[u8])> = files
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_slice()))
-        .collect();
-    write_stored_zip(path, &refs);
+    let mut archive = ZipWriter::new(File::create(path).expect("create zip"));
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    for (name, data) in files {
+        archive.start_file(name, stored).expect("start entry");
+        archive.write_all(&data).expect("write entry");
+    }
+    archive.finish().expect("finish zip");
 }
 
 fn read_parquet_batches(path: &Path) -> Vec<RecordBatch> {
@@ -208,66 +138,18 @@ fn make_field(node_id: &str, name: &str, datatype: &str) -> SourceNode {
     }
 }
 
-#[test]
-fn serving_mode_matches_python_contracts() {
-    let mixed = make_ast(vec![
-        make_ds(
-            "orders",
-            "Orders",
-            json!({"packaged_files": ["Data/orders.hyper"]}),
-            vec![],
-        ),
-        make_ds("live", "Live", json!({}), vec![]),
-    ]);
-    assert_eq!(
-        tableau_serving_mode(&mixed, Some(&BTreeSet::new())),
-        "unavailable"
-    );
-    assert_eq!(
-        tableau_serving_mode(&mixed, Some(&BTreeSet::from(["Orders".to_owned()]))),
-        "mixed"
-    );
+fn whole(column: &ColumnData) -> Vec<Option<i64>> {
+    match column {
+        ColumnData::Int64(values) => values.clone(),
+        other => panic!("whole numbers, not {other:?}"),
+    }
+}
 
-    let pure_extract = make_ast(vec![make_ds(
-        "orders",
-        "Orders",
-        json!({"packaged_files": ["Data/orders.hyper"]}),
-        vec![],
-    )]);
-    assert_eq!(
-        tableau_serving_mode(&pure_extract, Some(&BTreeSet::from(["Orders".to_owned()]))),
-        "extract"
-    );
-
-    let pure_live = make_ast(vec![make_ds("live", "Live", json!({}), vec![])]);
-    assert_eq!(tableau_serving_mode(&pure_live, None), "live");
-    assert_eq!(
-        tableau_serving_mode(&pure_live, Some(&BTreeSet::new())),
-        "live"
-    );
-
-    let partial = make_ast(vec![
-        make_ds(
-            "orders",
-            "Orders",
-            json!({"packaged_files": ["Data/orders.hyper"]}),
-            vec![],
-        ),
-        make_ds(
-            "extra",
-            "Extra",
-            json!({"packaged_files": ["Data/extra.hyper"]}),
-            vec![],
-        ),
-    ]);
-    assert_eq!(
-        tableau_serving_mode(&partial, Some(&BTreeSet::from(["Orders".to_owned()]))),
-        "partial"
-    );
-    assert_eq!(
-        tableau_serving_mode(&partial, Some(&BTreeSet::new())),
-        "unavailable"
-    );
+fn texts(column: &ColumnData) -> Vec<Option<&str>> {
+    match column {
+        ColumnData::Utf8(values) => values.iter().map(Option::as_deref).collect(),
+        other => panic!("texts, not {other:?}"),
+    }
 }
 
 #[test]
@@ -289,7 +171,7 @@ fn simple_and_nested_federation_preserve_keys_and_labels() {
         TypedTable::new(
             vec!["CustomerId".to_owned(), "Region".to_owned()],
             vec![
-                ColumnData::Int64(vec![Some(1), Some(2)]),
+                ColumnData::Int64(vec![Some(2), Some(3)]),
                 ColumnData::Utf8(vec![Some("West".to_owned()), Some("East".to_owned())]),
             ],
             2,
@@ -311,6 +193,21 @@ fn simple_and_nested_federation_preserve_keys_and_labels() {
         vec!["CustomerId", "Amount", "CustomerId (Customers)", "Region"]
     );
     assert_eq!(joined.row_count, 2);
+    assert_eq!(whole(&joined.data[0]), [Some(1), Some(2)]);
+    assert_eq!(whole(&joined.data[1]), [Some(10), Some(20)]);
+    assert_eq!(whole(&joined.data[2]), [None, Some(2)]);
+    assert_eq!(texts(&joined.data[3]), [None, Some("West")]);
+    let alone = federate_tables(&frames, None, None).expect("first table");
+    assert_eq!(alone.columns, ["CustomerId", "Region"]);
+    let named = json!({"kind": "table", "name": "orders$"});
+    let named = federate_tables(&frames, named.as_object(), Some(2)).expect("named table");
+    assert_eq!(whole(&named.data[1]), [Some(10), Some(20)]);
+    for spec in [None, Some(json!({"kind": "table", "name": "Orders"}))] {
+        let limited = federate_tables(&frames, spec.as_ref().and_then(Value::as_object), Some(1))
+            .expect_err("row limit");
+        assert_eq!(limited.message, "Datasource exceeds the row limit");
+        assert_eq!(limited.kind, PackagedErrorKind::SizeLimit);
+    }
 
     let mut abc = BTreeMap::new();
     abc.insert(
@@ -374,6 +271,14 @@ fn simple_and_nested_federation_preserve_keys_and_labels() {
         ]
     );
     assert_eq!(nested_res.row_count, 1);
+    let ids: Vec<_> = [0, 1, 3, 5]
+        .map(|column| whole(&nested_res.data[column]))
+        .concat();
+    assert_eq!(ids, [Some(1), Some(10), Some(10), Some(10)]);
+    let labels: Vec<_> = [2, 4, 6]
+        .map(|column| texts(&nested_res.data[column]))
+        .concat();
+    assert_eq!(labels, [Some("a1"), Some("b10"), Some("c10")]);
 
     let err = federate_tables(
         &abc,
@@ -430,6 +335,16 @@ fn full_outer_federation_and_row_limit_match_python() {
     let res = federate_tables(&frames, spec.as_object(), None).expect("full outer");
     assert_eq!(res.columns, vec!["id", "a_value", "id (B)", "b_value"]);
     assert_eq!(res.row_count, 5);
+    assert_eq!(whole(&res.data[0]), [Some(1), Some(2), None, None, None]);
+    assert_eq!(
+        texts(&res.data[1]),
+        [Some("a1"), Some("a2"), None, Some("anull"), None]
+    );
+    assert_eq!(whole(&res.data[2]), [None, Some(2), Some(3), None, None]);
+    assert_eq!(
+        texts(&res.data[3]),
+        [None, Some("b2"), Some("b3"), None, Some("bnull")]
+    );
 
     let err = federate_tables(&frames, spec.as_object(), Some(4)).expect_err("row limit");
     assert!(err.message.contains("row limit"));
@@ -673,11 +588,15 @@ fn packaged_rows_outside_a_data_source_filter_are_not_kept() {
     let datasets = materialize_tableau_datasets(&ast, &pkg, &options).expect("materialize");
     let ds = &datasets["Orders"];
     assert_eq!(ds.row_count, 2);
-    let rows: usize = read_parquet_batches(&ds.parquet_path)
+    let batches = read_parquet_batches(&ds.parquet_path);
+    let ids: Vec<i64> = batches
         .iter()
-        .map(RecordBatch::num_rows)
-        .sum();
-    assert_eq!(rows, 2);
+        .flat_map(|batch| {
+            let ids = batch.column(0).as_any().downcast_ref::<Int64Array>();
+            ids.expect("ids").values().to_vec()
+        })
+        .collect();
+    assert_eq!(ids, [1, 3]);
 }
 
 #[test]
@@ -935,4 +854,23 @@ fn excel_connector_export_and_federation_match_python() {
         materialize_tableau_datasets(&ast_json, &pkg, &MaterializeOptions::new(&out_dir))
             .expect("materialize excel");
     assert_eq!(materialized["Book"].row_count, 2);
+    let batches = read_parquet_batches(&materialized["Book"].parquet_path);
+    let names: Vec<_> = materialized["Book"]
+        .schema
+        .iter()
+        .map(|column| column.name.as_str())
+        .collect();
+    assert_eq!(names, ["Order ID", "Sales", "Active", "Order Date", "Note"]);
+    let sales = batches[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .expect("sales");
+    assert_eq!(sales.values().to_vec(), [10.5, 20.0]);
+    let notes = batches[0]
+        .column(4)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("notes");
+    assert_eq!((notes.value(0), notes.is_null(1)), ("alpha", true));
 }

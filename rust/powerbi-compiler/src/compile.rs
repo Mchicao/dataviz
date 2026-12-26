@@ -781,41 +781,6 @@ struct PresBinding {
     aggregation: Option<&'static str>,
 }
 
-const SHARED_FORMAT_KINDS: &[&str] = &[
-    "area",
-    "bar",
-    "column",
-    "combo",
-    "donut",
-    "line",
-    "lollipop",
-    "matrix",
-    "percent_stacked_bar",
-    "percent_stacked_column",
-    "pie",
-    "ribbon",
-    "scatter",
-    "percent_stacked_area",
-    "multi_row_card",
-    "shape",
-    "circle_view",
-    "density",
-    "radar",
-    "sankey",
-    "word_cloud",
-    "sunburst",
-    "polygon",
-    "stacked_area",
-    "stacked_bar",
-    "stacked_column",
-    "table",
-    "treemap",
-    "waterfall",
-    "map",
-    "gauge",
-    "funnel",
-];
-
 fn named_format(format: &str) -> String {
     if format.trim().eq_ignore_ascii_case("whole number") {
         "0".to_owned()
@@ -843,7 +808,7 @@ fn visual_format(
                 .and_then(|binding| binding.format_string.clone())
         });
     }
-    if !SHARED_FORMAT_KINDS.contains(&kind) {
+    if !dataviz_render_plan::SHARED_FORMAT_KINDS.contains(&kind) {
         return None;
     }
     let mut formats = BTreeSet::new();

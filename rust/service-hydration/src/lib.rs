@@ -29,7 +29,6 @@ pub use hyper_query::{
 pub use materialize::{
     load_csv_table, logical_aliases, materialize_tableau_datasets,
     materialize_tableau_datasets_async, referenced_excel_sheets, select_member,
-    tableau_serving_mode,
 };
 pub use model::{
     DatasetColumn, MaterializeOptions, MaterializedDataset, PackagedDataError, PackagedErrorKind,

@@ -881,40 +881,6 @@ fn intent_kind(intent: &str) -> &str {
         _ => "custom_visual",
     }
 }
-const SHARED_FORMAT_KINDS: &[&str] = &[
-    "area",
-    "bar",
-    "column",
-    "combo",
-    "donut",
-    "line",
-    "lollipop",
-    "matrix",
-    "percent_stacked_bar",
-    "percent_stacked_column",
-    "pie",
-    "ribbon",
-    "scatter",
-    "percent_stacked_area",
-    "multi_row_card",
-    "shape",
-    "circle_view",
-    "density",
-    "radar",
-    "sankey",
-    "word_cloud",
-    "sunburst",
-    "polygon",
-    "stacked_area",
-    "stacked_bar",
-    "stacked_column",
-    "table",
-    "treemap",
-    "waterfall",
-    "map",
-    "gauge",
-    "funnel",
-];
 fn visual_format<'a>(lookup: &ModelLookup<'_>, v: &'a Value, kind: &str) -> Option<&'a str> {
     let bindings = array(v, "bindings");
     if kind == "key_influencers" {
@@ -932,7 +898,7 @@ fn visual_format<'a>(lookup: &ModelLookup<'_>, v: &'a Value, kind: &str) -> Opti
             })
         });
     }
-    if !SHARED_FORMAT_KINDS.contains(&kind) {
+    if !dataviz_render_plan::SHARED_FORMAT_KINDS.contains(&kind) {
         return None;
     }
     let mut formats = BTreeSet::new();

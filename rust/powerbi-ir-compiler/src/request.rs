@@ -142,14 +142,6 @@ pub fn parse_request(root: Value, expected_protocol: &str, work: &mut Work) -> R
         });
     }
 
-    for node in &nodes {
-        for &child in &node.children {
-            if child >= nodes.len() {
-                return reject("invalid_child_index");
-            }
-        }
-    }
-
     let mut walk_order = Vec::with_capacity(nodes.len());
     let mut visited = vec![false; nodes.len()];
     let mut stack: Vec<(usize, usize)> = vec![(0, 1)];

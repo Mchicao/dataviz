@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufReader, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -10,10 +10,10 @@ use dataviz_pycompat::{casefold, parse_float, py_lower, strip, strip_brackets};
 use dataviz_service_core::{ServiceError, ServiceResult};
 use serde_json::{Map, Value};
 
-use crate::excel::{list_excel_sheet_names, load_excel_sheets};
+use crate::excel_tables::{list_excel_sheet_names, load_excel_sheets};
 use crate::file_relations::{FileRows, is_file_relation, load_file_relation};
-use crate::hyper::{HyperConfig, HyperLoad, HyperSession, load_hyper_rows};
-use crate::hyper_query::{BatchStream, HyperRows};
+use crate::hyper::{HyperConfig, HyperSession};
+use crate::hyper_query::{BatchStream, HyperLoad, HyperRows, load_hyper_rows};
 use crate::model::{
     DatasetColumn, MaterializeOptions, MaterializedDataset, PackagedDataError, PackagedErrorKind,
     dataset_parquet_filename, write_parquet_stream,
@@ -151,7 +151,9 @@ pub fn materialize_tableau_datasets(
             } else if ext == ".xls" || ext == ".xlsx" {
                 load_excel_dataset(&datasource.name, &member, federation, file_rows).map(in_memory)
             } else if ext == ".csv" {
-                load_csv_dataset(&datasource.name, &member, file_rows, datasource).map(in_memory)
+                load_csv_table(&datasource.name, &member, file_rows, Some(datasource))
+                    .and_then(|table| record_batches(&table))
+                    .map(in_memory)
             } else {
                 continue;
             };
@@ -251,52 +253,6 @@ pub fn materialize_tableau_datasets(
     }
     result?;
     Ok(datasets)
-}
-
-pub fn tableau_serving_mode(
-    source_ast: &SourceAst,
-    materialized_datasources: Option<&BTreeSet<String>>,
-) -> &'static str {
-    let mut packaged = BTreeSet::new();
-    let mut live = BTreeSet::new();
-    for ds in &source_ast.root.children {
-        if ds.kind != NodeKind::Datasource || ds.name == "Parameters" {
-            continue;
-        }
-        let is_packaged = ds
-            .attributes
-            .get("packaged_files")
-            .is_some_and(is_truthy_json);
-        if is_packaged {
-            packaged.insert(ds.name.as_str());
-        } else {
-            live.insert(ds.name.as_str());
-        }
-    }
-    let available: BTreeSet<&str> = match materialized_datasources {
-        None => packaged.clone(),
-        Some(present) => packaged
-            .iter()
-            .copied()
-            .filter(|name| present.contains(*name))
-            .collect(),
-    };
-    let has_unavailable = packaged.iter().any(|name| !available.contains(name));
-    if has_unavailable {
-        return if available.is_empty() {
-            "unavailable"
-        } else {
-            "partial"
-        };
-    }
-    if !packaged.is_empty() && !live.is_empty() {
-        return "mixed";
-    }
-    if packaged.is_empty() {
-        "live"
-    } else {
-        "extract"
-    }
 }
 
 pub fn select_member(
@@ -511,12 +467,11 @@ fn load_excel_dataset(
 fn record_batches(
     table: &TypedTable,
 ) -> Result<(SchemaRef, Vec<RecordBatch>, usize), PackagedDataError> {
-    let schema = table.schema();
     let batch = table
         .to_record_batch()
         .map_err(|err| PackagedDataError::new(err.message))?;
     let row_count = batch.num_rows();
-    Ok((schema, vec![batch], row_count))
+    Ok((batch.schema(), vec![batch], row_count))
 }
 
 pub fn load_csv_table(
@@ -526,25 +481,13 @@ pub fn load_csv_table(
     datasource: Option<&SourceNode>,
 ) -> Result<TypedTable, PackagedDataError> {
     let datatypes = column_datatypes(datasource);
-    let mut file = std::fs::File::open(path)
+    let bytes = std::fs::read(path)
         .map_err(|err| PackagedDataError::new(format!("Failed to open CSV: {err}")))?;
-    let mut bom_prefix = [0u8; 3];
-    let read_len = file
-        .read(&mut bom_prefix)
-        .map_err(|err| PackagedDataError::new(format!("Failed to read CSV: {err}")))?;
-    let mut bytes = Vec::new();
-    if read_len == 3 && bom_prefix == [0xEF, 0xBB, 0xBF] {
-        file.read_to_end(&mut bytes)
-            .map_err(|err| PackagedDataError::new(format!("Failed to read CSV: {err}")))?;
-    } else {
-        bytes.extend_from_slice(&bom_prefix[..read_len]);
-        file.read_to_end(&mut bytes)
-            .map_err(|err| PackagedDataError::new(format!("Failed to read CSV: {err}")))?;
-    }
+    let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
     let mut reader = ReaderBuilder::new()
         .has_headers(true)
         .flexible(true)
-        .from_reader(BufReader::new(std::io::Cursor::new(bytes)));
+        .from_reader(text);
 
     let headers: Vec<String> = reader
         .headers()
@@ -580,16 +523,6 @@ pub fn load_csv_table(
     }
 
     Ok(TypedTable::new(headers, typed_cols, row_count))
-}
-
-fn load_csv_dataset(
-    name: &str,
-    path: &Path,
-    max_rows: usize,
-    datasource: &SourceNode,
-) -> Result<(SchemaRef, Vec<RecordBatch>, usize), PackagedDataError> {
-    let table = load_csv_table(name, path, max_rows, Some(datasource))?;
-    record_batches(&table)
 }
 
 pub(crate) fn column_datatypes(datasource: Option<&SourceNode>) -> BTreeMap<String, String> {
@@ -704,7 +637,7 @@ pub(crate) fn parse_integral_i64(text: &str) -> Option<i64> {
         return None;
     }
     let mut digits = format!("{int_part}{frac_part}");
-    let scale = frac_part.len() as i32 - exp;
+    let scale = frac_part.len() as i64 - i64::from(exp);
     if scale > 0 {
         let cut = scale as usize;
         if cut >= digits.len() {
@@ -803,17 +736,6 @@ fn append_alias_columns(
     Ok((out_schema, out_batches))
 }
 
-fn is_truthy_json(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(flag) => *flag,
-        Value::Number(n) => n.as_f64().is_some_and(|v| v != 0.0),
-        Value::String(s) => !s.is_empty(),
-        Value::Array(items) => !items.is_empty(),
-        Value::Object(map) => !map.is_empty(),
-    }
-}
-
 fn file_extension(path: &Path) -> String {
     path.extension()
         .and_then(|e| e.to_str())
@@ -823,4 +745,19 @@ fn file_extension(path: &Path) -> String {
 
 fn is_extension(path: &Path, ext: &str) -> bool {
     file_extension(path) == ext
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whole_numbers_accept_every_exponent() {
+        assert_eq!(parse_integral_i64("0e-2147483648"), Some(0));
+        assert_eq!(parse_integral_i64("0.0e-2147483648"), Some(0));
+        assert_eq!(parse_integral_i64("1e-2147483648"), None);
+        assert_eq!(parse_integral_i64("1e2147483647"), None);
+        assert_eq!(parse_integral_i64("1200e-2"), Some(12));
+        assert_eq!(parse_integral_i64("12.50e1"), Some(125));
+    }
 }

@@ -384,13 +384,6 @@ fn query_operator(operator: &str) -> Res<&'static str> {
         "not_contains" => "not_contains",
         "starts_with" => "starts_with",
         "not_starts_with" => "not_starts_with",
-        "ends_with" => "ends_with",
-        "not_ends_with" => "not_ends_with",
-        "top_n" => {
-            return Err(value_error(
-                "filter operator <FilterOperator.TOP_N: 'top_n'> has no exact query translation",
-            ));
-        }
         _ => return reject("unknown_filter_operator"),
     })
 }

@@ -26,11 +26,6 @@ use crate::excel_tables::{HyperExport, normalized_table_name};
 use crate::hyper_query::{list_hyper_tables, rename_batches, textual};
 use crate::model::{PackagedDataError, write_parquet_batches};
 
-pub use crate::hyper_query::{
-    HyperLoad, HyperRows, hyper_relation_sql, load_hyper_rows, parse_hyper_bindings,
-    parse_hyper_lookup_keys,
-};
-
 const LARGE_HYPER_THRESHOLD_BYTES: u64 = 128 * 1024 * 1024;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -436,30 +431,22 @@ fn read_selected_hyper_table(
         )));
     }
     let preferred = normalized_table_name(preferred_table.unwrap_or(""));
-    let selected = tables
-        .iter()
-        .min_by_key(|table| {
-            let physical = normalized_table_name(table.unescaped());
-            if !preferred.is_empty() && physical == preferred {
-                (0u8, physical)
-            } else if !preferred.is_empty() && physical.starts_with(&format!("{preferred}_")) {
-                (1u8, physical)
-            } else {
-                (2u8, physical)
-            }
-        })
-        .ok_or_else(|| ServiceError::bad_request("The Hyper extract contains no tables"))?;
-    let selected_rank = {
-        let physical = normalized_table_name(selected.unescaped());
-        if !preferred.is_empty() && physical == preferred {
+    let rank = |table: &TableName| {
+        let physical = normalized_table_name(table.unescaped());
+        let rank = if !preferred.is_empty() && physical == preferred {
             0u8
         } else if !preferred.is_empty() && physical.starts_with(&format!("{preferred}_")) {
-            1u8
+            1
         } else {
-            2u8
-        }
+            2
+        };
+        (rank, physical)
     };
-    if tables.len() > 1 && selected_rank == 2 {
+    let selected = tables
+        .iter()
+        .min_by_key(|table| rank(table))
+        .ok_or_else(|| ServiceError::bad_request("The Hyper extract contains no tables"))?;
+    if tables.len() > 1 && rank(selected).0 == 2 {
         let available = tables
             .iter()
             .map(TableName::unescaped)

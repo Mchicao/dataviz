@@ -1,7 +1,7 @@
 mod aggregations;
 mod compiler;
 pub use aggregations::add_role_aggregations;
-pub use compiler::{analysis_plan, needs_operands, role_formats};
+pub use compiler::{SHARED_FORMAT_KINDS, analysis_plan, needs_operands, role_formats};
 
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};

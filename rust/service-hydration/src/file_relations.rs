@@ -229,19 +229,11 @@ impl Context<'_> {
         } else {
             part.columns.clone()
         };
+        let positions = text_positions(headers, &declared, format.header)
+            .ok_or_else(|| refused("A packaged file does not have the expected columns"))?;
         let mut columns = Vec::new();
         let mut data = Vec::new();
-        for (position, (name, datatype)) in declared.iter().enumerate() {
-            let named = headers.iter().position(|header| is_named(header, name));
-            let at = match named {
-                Some(at) => at,
-                None if !format.header || headers.len() == declared.len() => position,
-                None => {
-                    return Err(refused(
-                        "A packaged file does not have the expected columns",
-                    ));
-                }
-            };
+        for ((name, datatype), at) in declared.iter().zip(positions) {
             let values: Vec<Option<&str>> = rows
                 .iter()
                 .map(|row| row.get(at).map(String::as_str))
@@ -329,6 +321,35 @@ fn is_named(found: &str, declared: &str) -> bool {
     comparable(found) == comparable(declared)
 }
 
+fn named_positions(
+    shown: &[String],
+    columns: &[(String, String)],
+) -> impl Iterator<Item = Option<usize>> {
+    let mut used = BTreeSet::new();
+    columns.iter().map(move |(name, _)| {
+        let at = (0..shown.len()).find(|at| !used.contains(at) && is_named(&shown[*at], name))?;
+        used.insert(at);
+        Some(at)
+    })
+}
+
+fn text_positions(
+    headers: &[String],
+    columns: &[(String, String)],
+    has_header: bool,
+) -> Option<Vec<usize>> {
+    let named: Vec<Option<usize>> = named_positions(headers, columns).collect();
+    let used: BTreeSet<usize> = named.iter().flatten().copied().collect();
+    let is_positional = !has_header || headers.len() == columns.len();
+    named
+        .into_iter()
+        .enumerate()
+        .map(|(position, at)| {
+            at.or_else(|| (is_positional && !used.contains(&position)).then_some(position))
+        })
+        .collect()
+}
+
 fn header_row(rows: &[&[Data]], columns: &[(String, String)]) -> Option<(usize, Vec<usize>)> {
     if columns.is_empty() {
         return None;
@@ -338,15 +359,7 @@ fn header_row(rows: &[&[Data]], columns: &[(String, String)]) -> Option<(usize, 
         .enumerate()
         .find_map(|(index, row)| {
             let shown: Vec<String> = row.iter().map(cell_to_display_string).collect();
-            let mut used = BTreeSet::new();
-            columns
-                .iter()
-                .map(|(name, _)| {
-                    let at = (0..shown.len())
-                        .find(|at| !used.contains(at) && is_named(&shown[*at], name))?;
-                    used.insert(at);
-                    Some(at)
-                })
+            named_positions(&shown, columns)
                 .collect::<Option<Vec<_>>>()
                 .map(|positions| (index, positions))
         })
@@ -453,6 +466,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("one.txt"), "Id\tQty\n1\t1,000\n2\t5\n").unwrap();
         std::fs::write(root.path().join("two.txt"), "Id\tQty\n1\t7\n1\t8\n").unwrap();
+        std::fs::write(
+            root.path().join("wide.txt"),
+            "Id\tA\tB\n1\t10\t20\n2\t30\t40\n",
+        )
+        .unwrap();
+        std::fs::write(root.path().join("moved.txt"), "B\tA\n1\t2\n").unwrap();
         let datasource: SourceNode =
             serde_json::from_value(json!({"node_id": "d", "kind": "datasource", "name": "D"}))
                 .unwrap();
@@ -466,6 +485,57 @@ mod tests {
 
     fn table(name: &str) -> Value {
         json!({"kind": "table", "name": name})
+    }
+
+    fn whole(table: &TypedTable, column: usize) -> Vec<Option<i64>> {
+        match &table.data[column] {
+            ColumnData::Int64(values) => values.clone(),
+            other => panic!("whole numbers, not {other:?}"),
+        }
+    }
+
+    fn with_columns(name: &str, columns: Value) -> Value {
+        let mut part = part(name);
+        part["columns"] = columns;
+        json!({
+            "kind": "files",
+            "tables": [{"name": "t", "parts": [part]}],
+            "root": table("t"),
+        })
+    }
+
+    #[test]
+    fn each_declared_column_reads_its_own_position() {
+        let found = |headers: &[&str], names: &[&str], has_header: bool| {
+            let headers: Vec<String> = headers.iter().map(|&name| name.to_owned()).collect();
+            let columns: Vec<(String, String)> = names
+                .iter()
+                .map(|&name| (name.to_owned(), String::new()))
+                .collect();
+            text_positions(&headers, &columns, has_header)
+        };
+        assert_eq!(found(&["B", "A"], &["A", "B"], true), Some(vec![1, 0]));
+        assert_eq!(found(&["X", "B"], &["A", "B"], true), Some(vec![0, 1]));
+        assert_eq!(found(&["A", "A"], &["A", "A1"], true), Some(vec![0, 1]));
+        assert_eq!(found(&["A", "A"], &["A", "A"], true), Some(vec![0, 1]));
+        assert_eq!(found(&["A", "B"], &["B"], true), Some(vec![1]));
+        assert_eq!(found(&[], &["A", "B"], false), Some(vec![0, 1]));
+        assert_eq!(found(&["B", "C"], &["A", "B"], true), None);
+        assert_eq!(found(&["A", "A", "A1"], &["A", "A1", "A11"], true), None);
+        assert_eq!(found(&["A", "B"], &["C"], true), None);
+
+        let moved = with_columns("moved.txt", json!([["A", "integer"], ["B", "integer"]]));
+        let rows = load(&moved, 10).unwrap().table;
+        assert_eq!(rows.columns, ["A", "B"]);
+        assert_eq!([whole(&rows, 0), whole(&rows, 1)], [[Some(2)], [Some(1)]]);
+        let shared = with_columns("moved.txt", json!([["X", "integer"], ["B", "integer"]]));
+        let Err(refusal) = load(&shared, 10) else {
+            panic!("a column is never read twice");
+        };
+        assert_eq!(
+            refusal.message,
+            "A packaged file does not have the expected columns"
+        );
     }
 
     #[test]
@@ -494,24 +564,32 @@ mod tests {
         };
         assert!(limited.message.contains("row limit"));
 
+        let mut wide = part("wide.txt");
+        wide["columns"] = json!([["Id", "integer"], ["A", "integer"], ["B", "integer"]]);
         let pivoted = json!({
             "kind": "files",
             "tables": [{
                 "name": "p",
-                "parts": [part("one.txt")],
+                "parts": [wide],
                 "pivot": {
                     "names": "Kind",
                     "names_type": "string",
                     "values": "Value",
-                    "labels": ["Q"],
-                    "fields": ["Qty"],
+                    "labels": ["first", "second"],
+                    "fields": ["A", "B"],
                 },
             }],
             "root": table("p"),
         });
         let rows = load(&pivoted, 10).unwrap().table;
         assert_eq!(rows.columns, ["Id", "Kind", "Value"]);
-        assert_eq!(rows.row_count, 2);
+        assert_eq!(whole(&rows, 0), [Some(1), Some(1), Some(2), Some(2)]);
+        assert!(matches!(
+            &rows.data[1],
+            ColumnData::Utf8(values)
+                if values.iter().flatten().eq(["first", "second", "first", "second"])
+        ));
+        assert_eq!(whole(&rows, 2), [Some(10), Some(20), Some(30), Some(40)]);
 
         let tables = json!([
             {"name": "a", "parts": [part("one.txt")]},
@@ -522,7 +600,10 @@ mod tests {
             "tables": tables,
             "root": {"kind": "join", "join": "cross", "left": table("a"), "right": table("b")},
         });
-        assert_eq!(load(&crossed, 10).unwrap().table.row_count, 4);
+        let rows = load(&crossed, 10).unwrap().table;
+        assert_eq!(rows.columns, ["Id", "Qty", "Id (b)", "Qty (b)"]);
+        assert_eq!(whole(&rows, 1), [Some(1000), Some(1000), Some(5), Some(5)]);
+        assert_eq!(whole(&rows, 3), [Some(7), Some(8), Some(7), Some(8)]);
         assert!(load(&crossed, 3).is_err());
 
         let related = |root: &str, lookup: &str| {
@@ -534,11 +615,14 @@ mod tests {
             })
         };
         let repeated = load(&related("a", "b"), 10).unwrap();
-        assert_eq!(repeated.table.row_count, 2);
+        assert_eq!(repeated.table.columns, ["Id", "Qty"]);
+        assert_eq!(whole(&repeated.table, 1), [Some(1000), Some(5)]);
         assert_eq!(repeated.omitted, ["Id", "Qty"]);
         let unique = load(&related("b", "a"), 10).unwrap();
-        assert_eq!(unique.table.row_count, 2);
+        assert_eq!(unique.table.columns, ["Id", "Qty", "Id (a)", "Qty (a)"]);
+        assert_eq!(whole(&unique.table, 1), [Some(7), Some(8)]);
+        assert_eq!(whole(&unique.table, 2), [Some(1), Some(1)]);
+        assert_eq!(whole(&unique.table, 3), [Some(1000), Some(1000)]);
         assert_eq!(unique.omitted, ["[a].[unmatched rows]"]);
-        assert!(unique.table.columns.len() >= 3);
     }
 }

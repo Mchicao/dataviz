@@ -641,11 +641,9 @@ impl Visitor<'_> for ScalarKeySeed<'_> {
     }
 }
 
-struct ScalarTagSeed<'a> {
-    failure: &'a Failure,
-}
+struct ScalarTagSeed;
 
-impl<'de> DeserializeSeed<'de> for ScalarTagSeed<'_> {
+impl<'de> DeserializeSeed<'de> for ScalarTagSeed {
     type Value = ScalarTag;
 
     fn deserialize<D: de::Deserializer<'de>>(
@@ -656,7 +654,7 @@ impl<'de> DeserializeSeed<'de> for ScalarTagSeed<'_> {
     }
 }
 
-impl Visitor<'_> for ScalarTagSeed<'_> {
+impl Visitor<'_> for ScalarTagSeed {
     type Value = ScalarTag;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -665,10 +663,6 @@ impl Visitor<'_> for ScalarTagSeed<'_> {
 
     fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
         Ok(ScalarTag::from_tag(v))
-    }
-
-    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-        Err(reject(self.failure, cell_error("invalid")))
     }
 }
 
@@ -715,10 +709,6 @@ impl<'de> Visitor<'de> for RawCellValueSeed<'_> {
         Ok(RawCellValue::Str(Cow::Owned(v)))
     }
 
-    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-        Err(reject(self.failure, cell_error("invalid")))
-    }
-
     fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
         Err(reject(self.failure, cell_error("invalid")))
     }
@@ -761,9 +751,7 @@ impl<'de> Visitor<'de> for ScalarCellSeed<'_> {
                             RuntimeError::invalid_request("duplicate JSON key"),
                         ));
                     }
-                    kind = Some(access.next_value_seed(ScalarTagSeed {
-                        failure: self.failure,
-                    })?);
+                    kind = Some(access.next_value_seed(ScalarTagSeed)?);
                 }
                 ScalarFieldKey::Value => {
                     if raw_value.is_some() {
@@ -833,13 +821,6 @@ impl<'de> Visitor<'de> for CompactCellSeed<'_> {
 
     fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
         Ok(Scalar::Int(BigInt::from(v)))
-    }
-
-    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
-        if v.len() > self.max_cell_bytes {
-            return Err(reject(self.failure, cell_error("bounds")));
-        }
-        Ok(Scalar::String(v.to_owned()))
     }
 
     fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {

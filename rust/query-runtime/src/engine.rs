@@ -2695,11 +2695,6 @@ pub fn execute_request(
                 .iter()
                 .position(|item| item.expression == key.expression)
             {
-                if out_names[alias_idx].is_empty() {
-                    return Err(RuntimeError::unknown_field(
-                        "ordenación fuera de columnas de salida: ''",
-                    ));
-                }
                 Some(alias_idx)
             } else {
                 if expr_name.is_empty() {

@@ -1,4 +1,6 @@
-use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
+use chrono::{
+    DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Timelike,
+};
 use num_bigint::{BigInt, BigUint, Sign};
 use num_integer::Integer;
 use num_traits::{One, Signed, ToPrimitive, Zero};
@@ -284,29 +286,6 @@ impl DecimalValue {
             }
         }
         out
-    }
-
-    pub fn to_bigint_exact(&self) -> Option<BigInt> {
-        if self.is_zero() {
-            return Some(BigInt::zero());
-        }
-        if self.exp >= 0 {
-            let mag = &self.coeff * pow10(self.exp as usize);
-            return Some(BigInt::from_biguint(
-                if self.sign { Sign::Minus } else { Sign::Plus },
-                mag,
-            ));
-        }
-        let factor = pow10((-self.exp) as usize);
-        let (q, rem) = self.coeff.div_rem(&factor);
-        if rem.is_zero() {
-            Some(BigInt::from_biguint(
-                if self.sign { Sign::Minus } else { Sign::Plus },
-                q,
-            ))
-        } else {
-            None
-        }
     }
 
     pub fn floor_bigint(&self) -> BigInt {
@@ -947,7 +926,7 @@ impl Scalar {
                 format!("{base}{sign}{oh:02}:{om:02}")
             }
             Scalar::Time(t) => {
-                if t.and_utc_micros_zero() {
+                if t.nanosecond() == 0 {
                     t.format("%H:%M:%S").to_string()
                 } else {
                     t.format("%H:%M:%S%.6f").to_string()
@@ -971,17 +950,6 @@ impl Scalar {
     }
 }
 
-trait TimeMicroCheck {
-    fn and_utc_micros_zero(&self) -> bool;
-}
-
-impl TimeMicroCheck for NaiveTime {
-    fn and_utc_micros_zero(&self) -> bool {
-        use chrono::Timelike;
-        self.nanosecond() == 0
-    }
-}
-
 pub fn format_python_float(f: f64) -> String {
     let abs = f.abs();
     if abs != 0.0 && !(1e-4..1e16).contains(&abs) {
@@ -992,47 +960,8 @@ pub fn format_python_float(f: f64) -> String {
         {
             return format!("{sign}{mant}e{exp_val:+03}");
         }
-        let digits_only: String = s_abs.chars().filter(|c| c.is_ascii_digit()).collect();
-        let trimmed = digits_only.trim_start_matches('0').trim_end_matches('0');
-        let exp_val = if let Some(dot) = s_abs.find('.') {
-            if let Some(first_nz) = s_abs.find(|c: char| c.is_ascii_digit() && c != '0') {
-                if first_nz < dot {
-                    (dot - first_nz - 1) as i32
-                } else {
-                    -((first_nz - dot) as i32)
-                }
-            } else {
-                0
-            }
-        } else {
-            0
-        };
-        if !trimmed.is_empty() {
-            return if trimmed.len() == 1 {
-                format!("{sign}{trimmed}e{exp_val:+03}")
-            } else {
-                format!("{sign}{}.{}e{exp_val:+03}", &trimmed[..1], &trimmed[1..])
-            };
-        }
     }
     format!("{f:?}")
-}
-
-#[derive(Clone, Debug)]
-pub enum NumOperand<'a> {
-    Int(BigInt),
-    Float(f64),
-    Decimal(&'a DecimalValue),
-}
-
-pub fn as_numeric(scalar: &Scalar) -> Option<NumOperand<'_>> {
-    match scalar {
-        Scalar::Bool(b) => Some(NumOperand::Int(BigInt::from(if *b { 1 } else { 0 }))),
-        Scalar::Int(i) => Some(NumOperand::Int(i.clone())),
-        Scalar::Float(f) => Some(NumOperand::Float(*f)),
-        Scalar::Decimal(d) => Some(NumOperand::Decimal(d)),
-        _ => None,
-    }
 }
 
 enum NumRef<'a> {
@@ -1235,22 +1164,14 @@ pub fn parse_iso_datetime(raw: &str) -> Option<DateTimeKind> {
     if let Ok(dt) = DateTime::parse_from_str(&normalized, "%Y-%m-%dT%H:%M:%S%.f%:z") {
         return Some(DateTimeKind::Fixed(dt));
     }
-    if let Ok(dt) = DateTime::parse_from_str(&normalized, "%Y-%m-%dT%H:%M:%S%:z") {
-        return Some(DateTimeKind::Fixed(dt));
-    }
     if let Ok(dt) = NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%dT%H:%M:%S%.f") {
-        return Some(DateTimeKind::Naive(dt));
-    }
-    if let Ok(dt) = NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%dT%H:%M:%S") {
         return Some(DateTimeKind::Naive(dt));
     }
     None
 }
 
 pub fn parse_iso_time(raw: &str) -> Option<NaiveTime> {
-    NaiveTime::parse_from_str(raw, "%H:%M:%S%.f")
-        .or_else(|_| NaiveTime::parse_from_str(raw, "%H:%M:%S"))
-        .ok()
+    NaiveTime::parse_from_str(raw, "%H:%M:%S%.f").ok()
 }
 
 pub fn parse_date_diff_operand(raw: &str) -> Option<DateTimeKind> {
@@ -1408,7 +1329,7 @@ fn format_datetime_fixed(dt: &DateTime<FixedOffset>) -> String {
 }
 
 fn format_time(t: NaiveTime) -> String {
-    if t.and_utc_micros_zero() {
+    if t.nanosecond() == 0 {
         t.format("%H:%M:%S").to_string()
     } else {
         t.format("%H:%M:%S%.6f").to_string()

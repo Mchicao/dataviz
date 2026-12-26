@@ -1,5 +1,5 @@
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 pub const PROTOCOL: &str = "dataviz.twbx_extractor.v1";
 pub const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
@@ -131,26 +131,6 @@ fn req_finite_f64(obj: &Map<String, Value>, key: &str) -> Result<f64, &'static s
         return Err("non_finite_float");
     }
     Ok(val)
-}
-
-fn req_str_list<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<Vec<&'a str>, &'static str> {
-    let Some(Value::Array(items)) = obj.get(key) else {
-        return Err("bad_list_field");
-    };
-    if items.len() > MAX_ENTRIES {
-        return Err("entries_budget");
-    }
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let Some(s) = item.as_str() else {
-            return Err("bad_str_field");
-        };
-        if s.len() > MAX_STRING || s.contains('\0') {
-            return Err("string_budget");
-        }
-        out.push(s);
-    }
-    Ok(out)
 }
 
 fn is_windows_reserved_part(part: &str) -> bool {
@@ -289,7 +269,7 @@ fn validate_entries(
 ) -> Result<(Vec<ValidatedEntry>, usize), OracleFail> {
     let mut extracted_files: HashSet<String> = HashSet::with_capacity(entries.len());
     let mut validated: Vec<ValidatedEntry> = Vec::with_capacity(entries.len());
-    let mut twb_index: Option<usize> = None;
+    let mut workbook: Option<(bool, usize)> = None;
 
     for (index, entry) in entries.iter().enumerate() {
         let member = entry.filename;
@@ -317,8 +297,14 @@ fn validate_entries(
                     "Ruta de extracción duplicada dentro del TWBX: {member}"
                 )));
             }
-            if member.to_lowercase().ends_with(".twb") {
-                twb_index = Some(index);
+            let in_root = rel_parts.len() == 1;
+            let is_metadata = rel_parts.first() == Some(&"__MACOSX")
+                || rel_parts.last().is_some_and(|name| name.starts_with("._"));
+            if member.to_lowercase().ends_with(".twb")
+                && !is_metadata
+                && workbook.is_none_or(|(found_in_root, _)| in_root || !found_in_root)
+            {
+                workbook = Some((in_root, index));
             }
         }
         validated.push(ValidatedEntry {
@@ -330,7 +316,7 @@ fn validate_entries(
         });
     }
 
-    let Some(twb_idx) = twb_index else {
+    let Some((_, twb_idx)) = workbook else {
         return Err(OracleFail::FileNotFoundError(
             "No se encontró ningún archivo .twb principal en el paquete .twbx".to_string(),
         ));
@@ -474,129 +460,6 @@ fn plan_selective_twb(
     ))
 }
 
-fn plan_selective_members(
-    entries: &[Entry<'_>],
-    referenced_paths: &[&str],
-    budgets: &SelectiveBudgets<'_>,
-) -> Result<Value, OracleFail> {
-    check_archive_and_members(
-        entries.len(),
-        budgets.archive_size,
-        budgets.max_archive_bytes,
-        budgets.max_members,
-    )?;
-    let (validated, twb_idx) = validate_entries(entries, budgets.is_windows)?;
-    let twb = &validated[twb_idx];
-
-    let mut exact_map: HashMap<&str, usize> = HashMap::new();
-    let mut ci_map: HashMap<String, Vec<usize>> = HashMap::new();
-    for item in &validated {
-        if item.is_dir {
-            continue;
-        }
-        exact_map.insert(item.relative_path.as_str(), item.index);
-        ci_map
-            .entry(dataviz_pycompat::py_lower(&item.relative_path))
-            .or_default()
-            .push(item.index);
-    }
-
-    let mut selected_indices: HashSet<usize> = HashSet::new();
-    for raw_ref in referenced_paths {
-        if has_unsafe_windows_part(raw_ref) {
-            continue;
-        }
-        let Ok(parts) = resolve_member_relative(raw_ref) else {
-            continue;
-        };
-        if parts.is_empty() {
-            continue;
-        }
-        let normalized = parts.join("/");
-        if let Some(&idx) = exact_map.get(normalized.as_str()) {
-            if idx != twb_idx {
-                selected_indices.insert(idx);
-            }
-            continue;
-        }
-        let lowered = dataviz_pycompat::py_lower(&normalized);
-        if let Some(candidates) = ci_map.get(&lowered)
-            && candidates.len() == 1
-            && candidates[0] != twb_idx
-        {
-            selected_indices.insert(candidates[0]);
-        }
-    }
-
-    check_file_limit(twb.file_size, budgets.max_file_bytes)?;
-    let twb_basis = if twb.compress_size > 0 {
-        u128::from(twb.compress_size)
-    } else {
-        u128::from(budgets.archive_size)
-    };
-    check_ratio(
-        u128::from(twb.file_size),
-        twb_basis,
-        budgets.max_ratio,
-        budgets.max_ratio_text,
-    )?;
-
-    let mut selected_uncompressed: u128 = u128::from(twb.file_size);
-    let mut selected_compressed: u128 = u128::from(twb.compress_size);
-    let mut plan: Vec<Value> = Vec::with_capacity(selected_indices.len());
-
-    for item in &validated {
-        if !selected_indices.contains(&item.index) {
-            continue;
-        }
-        check_file_limit(item.file_size, budgets.max_file_bytes)?;
-        let item_basis = if item.compress_size > 0 {
-            u128::from(item.compress_size)
-        } else {
-            u128::from(budgets.archive_size)
-        };
-        check_ratio(
-            u128::from(item.file_size),
-            item_basis,
-            budgets.max_ratio,
-            budgets.max_ratio_text,
-        )?;
-        selected_uncompressed = selected_uncompressed.saturating_add(u128::from(item.file_size));
-        selected_compressed = selected_compressed.saturating_add(u128::from(item.compress_size));
-        plan.push(json!({
-            "index": item.index,
-            "relative_path": item.relative_path,
-            "is_dir": false,
-        }));
-    }
-
-    check_total_limit(selected_uncompressed, budgets.max_total_bytes)?;
-    let total_basis = if selected_compressed > 0 {
-        selected_compressed
-    } else {
-        u128::from(budgets.archive_size)
-    };
-    check_ratio(
-        selected_uncompressed,
-        total_basis,
-        budgets.max_ratio,
-        budgets.max_ratio_text,
-    )?;
-
-    let total_uncompressed_u64 = u64::try_from(selected_uncompressed).unwrap_or(u64::MAX);
-    let total_compressed_u64 = u64::try_from(selected_compressed).unwrap_or(u64::MAX);
-
-    Ok(envelope(
-        "ok",
-        json!({
-            "twb_relative_path": twb.relative_path,
-            "total_uncompressed_size": total_uncompressed_u64,
-            "total_compressed_size": total_compressed_u64,
-            "plan": plan,
-        }),
-    ))
-}
-
 fn execute(input: &[u8]) -> Result<Value, &'static str> {
     if input.len() > MAX_INPUT_BYTES {
         return Err("input_budget");
@@ -711,60 +574,6 @@ fn execute(input: &[u8]) -> Result<Value, &'static str> {
                 Ok(resp) => resp,
                 Err(err) => oracle_error(err),
             })
-        }
-        "plan_selective_members" => {
-            require_keys(
-                obj,
-                &[
-                    "protocol",
-                    "op",
-                    "output_dir",
-                    "is_windows",
-                    "archive_size",
-                    "max_archive_bytes",
-                    "max_members",
-                    "max_file_bytes",
-                    "max_total_bytes",
-                    "max_ratio",
-                    "max_ratio_text",
-                    "referenced_paths",
-                    "entries",
-                ],
-            )?;
-            let output_dir = req_str(obj, "output_dir")?;
-            if output_dir.is_empty() || output_dir.contains('\0') {
-                return Err("bad_output_dir");
-            }
-            let is_windows = req_bool(obj, "is_windows")?;
-            let archive_size = req_u64(obj, "archive_size")?;
-            let max_archive_bytes = req_i64(obj, "max_archive_bytes")?;
-            let max_members = req_i64(obj, "max_members")?;
-            let max_file_bytes = req_i64(obj, "max_file_bytes")?;
-            let max_total_bytes = req_i64(obj, "max_total_bytes")?;
-            let max_ratio = req_finite_f64(obj, "max_ratio")?;
-            let max_ratio_text = req_str(obj, "max_ratio_text")?;
-            if max_ratio_text.is_empty() || max_ratio_text.contains('\0') {
-                return Err("bad_max_ratio_text");
-            }
-            let referenced_paths = req_str_list(obj, "referenced_paths")?;
-            let entries = parse_entries(obj)?;
-            let budgets = SelectiveBudgets {
-                is_windows,
-                archive_size,
-                max_archive_bytes,
-                max_members,
-                max_twb_bytes: max_file_bytes,
-                max_file_bytes,
-                max_total_bytes,
-                max_ratio,
-                max_ratio_text,
-            };
-            Ok(
-                match plan_selective_members(&entries, &referenced_paths, &budgets) {
-                    Ok(resp) => resp,
-                    Err(err) => oracle_error(err),
-                },
-            )
         }
         _ => Err("unsupported_op"),
     }

@@ -1,10 +1,9 @@
 mod parser;
-mod py;
 
 use roxmltree::{Document, ParsingOptions};
 use serde_json::{Map, Value, json};
 
-use py::Outcome;
+type Outcome<T> = Result<T, &'static str>;
 
 pub const PROTOCOL: &str = "dataviz.tableau_parser.v1";
 pub const MAX_XML_BYTES: usize = 16 * 1024 * 1024;
@@ -12,7 +11,6 @@ pub const MAX_INPUT_BYTES: usize = 24 * 1024 * 1024;
 pub const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_JSON_DEPTH: usize = 8;
 pub const MAX_JSON_NODES: usize = 1_500_000;
-pub const MAX_DATASOURCES: usize = 65_536;
 const MAX_XML_NODES: u32 = 4_000_000;
 
 fn envelope(status: &str, extra: Map<String, Value>) -> Value {
@@ -60,27 +58,6 @@ fn parse_xml(text: &str) -> Outcome<Document<'_>> {
     })
 }
 
-fn workbook_operation(request: &Map<String, Value>, op: &str) -> Outcome<Value> {
-    let keys: &[&str] = if op == "workbook_ir" {
-        &["protocol", "op", "xml", "typed"]
-    } else {
-        &["protocol", "op", "xml"]
-    };
-    require_keys(request, keys)?;
-    let document = parse_xml(xml_field(request, "xml")?)?;
-    let root = document.root_element();
-    Ok(match op {
-        "detailed_datasources" => json!(parser::detailed_datasources(root)),
-        _ => {
-            let typed = request
-                .get("typed")
-                .and_then(Value::as_bool)
-                .ok_or("bad_typed_flag")?;
-            parser::workbook_ir(root, typed)?
-        }
-    })
-}
-
 fn handle(input: &[u8]) -> Outcome<Value> {
     if input.len() > MAX_INPUT_BYTES {
         return Err("request_budget");
@@ -100,10 +77,12 @@ fn handle(input: &[u8]) -> Outcome<Value> {
         .get("op")
         .and_then(Value::as_str)
         .ok_or("bad_operation")?;
-    match op {
-        "detailed_datasources" | "workbook_ir" => workbook_operation(request, op),
-        _ => Err("unsupported_operation"),
+    if op != "workbook_ir" {
+        return Err("unsupported_operation");
     }
+    require_keys(request, &["protocol", "op", "xml"])?;
+    let document = parse_xml(xml_field(request, "xml")?)?;
+    Ok(parser::workbook_ir(document.root_element()))
 }
 
 pub fn run(input: &[u8]) -> Vec<u8> {

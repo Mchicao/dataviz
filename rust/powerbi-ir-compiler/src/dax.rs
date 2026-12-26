@@ -70,7 +70,7 @@ impl Expr {
     }
 }
 
-pub fn normalize_int_str(raw: &str) -> Option<String> {
+fn normalize_int_str(raw: &str) -> Option<String> {
     let bytes = raw.as_bytes();
     if bytes.is_empty() {
         return None;
@@ -337,27 +337,6 @@ pub fn validate_expression(expr: &Expr) -> Res<usize> {
     Ok(visits)
 }
 
-pub fn same_expr(left: &Expr, right: &Expr) -> bool {
-    let mut pending = vec![(left, right)];
-    while let Some((a, b)) = pending.pop() {
-        if a.kind != b.kind
-            || a.value != b.value
-            || a.data_type != b.data_type
-            || a.name != b.name
-            || a.entity != b.entity
-            || a.op != b.op
-            || a.distinct != b.distinct
-            || a.children.len() != b.children.len()
-        {
-            return false;
-        }
-        for (ca, cb) in a.children.iter().zip(b.children.iter()) {
-            pending.push((ca, cb));
-        }
-    }
-    true
-}
-
 fn blank_tested(node: &Expr) -> Option<&Expr> {
     if node.kind == "binary"
         && node.op == "eq"
@@ -406,9 +385,9 @@ fn count_indicator(node: &Expr) -> bool {
 fn zero_filled(node: &Expr, operand: &Expr) -> bool {
     node.kind == "conditional"
         && node.children.len() == 3
-        && blank_tested(&node.children[0]).is_some_and(|t| same_expr(t, operand))
+        && blank_tested(&node.children[0]).is_some_and(|t| t == operand)
         && node.children[1].is_zero()
-        && same_expr(&node.children[2], operand)
+        && node.children[2] == *operand
 }
 
 fn blank_guarded(node: &Expr, op: &str, operand: &Expr, zero_left: bool) -> bool {
@@ -419,7 +398,7 @@ fn blank_guarded(node: &Expr, op: &str, operand: &Expr, zero_left: bool) -> bool
     let Some(tested) = blank_tested(&node.children[0]) else {
         return false;
     };
-    if !same_expr(tested, operand)
+    if tested != operand
         || computed.kind != "binary"
         || computed.op != op
         || computed.children.len() != 2
@@ -428,7 +407,7 @@ fn blank_guarded(node: &Expr, op: &str, operand: &Expr, zero_left: bool) -> bool
     }
     let zero_idx = if zero_left { 0 } else { 1 };
     let op_idx = if zero_left { 1 } else { 0 };
-    computed.children[zero_idx].is_zero() && same_expr(&computed.children[op_idx], operand)
+    computed.children[zero_idx].is_zero() && computed.children[op_idx] == *operand
 }
 
 #[derive(Clone)]
@@ -647,7 +626,7 @@ pub fn classify_lowered(expr: &Expr) -> Res<(&'static str, bool)> {
                             }
                         } else {
                             let (when_blank, otherwise) = (&node.children[1], &node.children[2]);
-                            if when_blank.is_zero() && same_expr(otherwise, t) {
+                            if when_blank.is_zero() && otherwise == t {
                                 stack.push(Step::CombineTemplate {
                                     sort: "numeric",
                                     operand: None,
@@ -677,7 +656,7 @@ pub fn classify_lowered(expr: &Expr) -> Res<(&'static str, bool)> {
                             if otherwise.children.len() == 2 {
                                 let right = &otherwise.children[1];
                                 if right.kind == "conditional"
-                                    && same_expr(&otherwise.children[0], t)
+                                    && otherwise.children[0] == *t
                                     && let Some(operand) =
                                         right.children.first().and_then(blank_tested)
                                     && zero_filled(right, operand)
@@ -865,7 +844,7 @@ pub fn classify_lowered(expr: &Expr) -> Res<(&'static str, bool)> {
 
 fn eval_template_direct(node: &Expr, tested: &Expr) -> Res<Option<SortResult>> {
     let (when_blank, otherwise) = (&node.children[1], &node.children[2]);
-    if when_blank.is_zero() && same_expr(otherwise, tested) {
+    if when_blank.is_zero() && otherwise == tested {
         return Ok(Some(SortResult {
             sort: "numeric",
             val: SortVal::None,
@@ -891,7 +870,7 @@ fn eval_template_direct(node: &Expr, tested: &Expr) -> Res<Option<SortResult>> {
         return Err(dax_error("unsupported_semantics"));
     }
     let right = &otherwise.children[1];
-    if right.kind != "conditional" || !same_expr(&otherwise.children[0], tested) {
+    if right.kind != "conditional" || otherwise.children[0] != *tested {
         return Err(dax_error("unsupported_semantics"));
     }
     let Some(operand) = right.children.first().and_then(blank_tested) else {
@@ -1038,6 +1017,22 @@ fn numeric_measure_cost(
     Ok(Some(total))
 }
 
+fn quoted_name(chars: &[char], idx: &mut usize, close: char) -> Option<String> {
+    let mut out = String::new();
+    loop {
+        *idx += 1;
+        let current = *chars.get(*idx)?;
+        if current == close {
+            *idx += 1;
+            if chars.get(*idx) != Some(&close) {
+                break;
+            }
+        }
+        out.push(current);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 pub fn column_reference(text: &str) -> Option<(String, String)> {
     let chars: Vec<char> = text.chars().collect();
     let mut idx = 0usize;
@@ -1045,28 +1040,7 @@ pub fn column_reference(text: &str) -> Option<(String, String)> {
         idx += 1;
     }
     let table = if chars.get(idx) == Some(&'\'') {
-        idx += 1;
-        let start = idx;
-        let mut out = String::new();
-        let mut closed = false;
-        while idx < chars.len() {
-            if chars[idx] == '\'' {
-                if chars.get(idx + 1) == Some(&'\'') {
-                    out.push('\'');
-                    idx += 2;
-                    continue;
-                }
-                closed = true;
-                break;
-            }
-            out.push(chars[idx]);
-            idx += 1;
-        }
-        if !closed || idx == start {
-            return None;
-        }
-        idx += 1;
-        out
+        quoted_name(&chars, &mut idx, '\'')?
     } else if chars
         .get(idx)
         .is_some_and(|c| c.is_ascii_alphabetic() || *c == '_')
@@ -1089,24 +1063,49 @@ pub fn column_reference(text: &str) -> Option<(String, String)> {
     if chars.get(idx) != Some(&'[') {
         return None;
     }
-    idx += 1;
-    let col_start = idx;
-    while idx < chars.len() && chars[idx] != ']' {
-        idx += 1;
-    }
-    if idx == col_start || chars.get(idx) != Some(&']') {
-        return None;
-    }
-    let column_raw: String = chars[col_start..idx].iter().collect();
-    idx += 1;
-    while idx < chars.len() {
-        if !is_py_space(chars[idx]) {
-            return None;
+    let column = quoted_name(&chars, &mut idx, ']')?;
+    chars[idx..]
+        .iter()
+        .all(|c| is_py_space(*c))
+        .then_some((table, column))
+}
+
+fn after_quoted(bytes: &[u8], start: usize) -> Option<usize> {
+    let close = match bytes[start] {
+        quote @ (b'"' | b'\'') => quote,
+        b'[' => b']',
+        _ => return None,
+    };
+    let mut index = start + 1;
+    while index < bytes.len() {
+        if bytes[index] == close {
+            if bytes.get(index + 1) != Some(&close) {
+                return Some(index + 1);
+            }
+            index += 1;
         }
-        idx += 1;
+        index += 1;
     }
-    let column = column_raw.replace("]]", "]");
-    Some((table, column))
+    Some(index)
+}
+
+fn closes_at_end(bytes: &[u8]) -> bool {
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if let Some(next) = after_quoted(bytes, index) {
+            index = next;
+            continue;
+        }
+        index += 1;
+        match bytes[index - 1] {
+            b'(' => depth += 1,
+            b')' if depth == 1 => return index == bytes.len(),
+            b')' => depth -= 1,
+            _ => {}
+        }
+    }
+    false
 }
 
 pub fn split_dax_arguments(text: &str) -> Vec<String> {
@@ -1115,45 +1114,19 @@ pub fn split_dax_arguments(text: &str) -> Vec<String> {
     let mut start = 0usize;
     let mut paren = 0usize;
     let mut brace = 0usize;
-    let mut bracket = 0usize;
-    let mut in_string = false;
-    let mut in_identifier = false;
     let mut index = 0usize;
 
     while index < bytes.len() {
-        let ch = bytes[index];
-        if in_string {
-            if ch == b'"' {
-                if bytes.get(index + 1) == Some(&b'"') {
-                    index += 2;
-                    continue;
-                }
-                in_string = false;
-            }
-            index += 1;
+        if let Some(next) = after_quoted(bytes, index) {
+            index = next;
             continue;
         }
-        if in_identifier {
-            if ch == b'\'' {
-                if bytes.get(index + 1) == Some(&b'\'') {
-                    index += 2;
-                    continue;
-                }
-                in_identifier = false;
-            }
-            index += 1;
-            continue;
-        }
-        match ch {
-            b'"' => in_string = true,
-            b'\'' => in_identifier = true,
+        match bytes[index] {
             b'(' => paren += 1,
             b')' => paren = paren.saturating_sub(1),
             b'{' => brace += 1,
             b'}' => brace = brace.saturating_sub(1),
-            b'[' => bracket += 1,
-            b']' => bracket = bracket.saturating_sub(1),
-            b',' if paren == 0 && brace == 0 && bracket == 0 => {
+            b',' if paren == 0 && brace == 0 => {
                 parts.push(strip(&text[start..index]).to_owned());
                 start = index + 1;
             }
@@ -1183,7 +1156,7 @@ pub fn dax_function(text: &str) -> Option<(String, Vec<String>)> {
     let name = trimmed[..idx].to_ascii_uppercase();
     let rest = &trimmed[idx..];
     let after_ws = rest.trim_start_matches(is_py_space);
-    if !after_ws.starts_with('(') || !after_ws.ends_with(')') {
+    if !after_ws.starts_with('(') || !closes_at_end(after_ws.as_bytes()) {
         return None;
     }
     let inner = &after_ws[1..after_ws.len() - 1];
@@ -1341,6 +1314,22 @@ pub fn infer_dax_value_type(
     table_source: &str,
     tables: &Tables,
 ) -> Res<Option<String>> {
+    let mut averaged = false;
+    let found = argument_type(expression, known_types, table_source, tables, &mut averaged)?;
+    Ok(if averaged && found.as_deref() == Some("integer") {
+        Some("decimal".to_owned())
+    } else {
+        found
+    })
+}
+
+fn argument_type(
+    expression: &str,
+    known_types: &HashMap<(String, String), String>,
+    table_source: &str,
+    tables: &Tables,
+    averaged: &mut bool,
+) -> Res<Option<String>> {
     let mut current = expression.to_owned();
     for _ in 0..MAX_TREE_DEPTH {
         let text = strip(&current);
@@ -1379,6 +1368,7 @@ pub fn infer_dax_value_type(
                 | "SELECTEDVALUE"
         ) && !args.is_empty()
         {
+            *averaged |= name.starts_with("AVERAGE");
             let target = if name.ends_with('X') && args.len() > 1 {
                 &args[args.len() - 1]
             } else {
@@ -1425,4 +1415,56 @@ pub fn calculated_table_aliases(expression: &str) -> (HashMap<String, String>, S
         }
     }
     (aliases, args[0].clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inferred(expression: &str) -> Option<String> {
+        let tables = Tables {
+            fold: HashMap::new(),
+            lower: HashMap::new(),
+            escapes: HashMap::new(),
+            digits: HashMap::new(),
+        };
+        let known = [("Qty", "integer"), ("Day", "date")]
+            .map(|(name, kind)| (("Sales".to_owned(), name.to_owned()), kind.to_owned()));
+        infer_dax_value_type(expression, &known.into(), "", &tables)
+            .unwrap_or_else(|_| panic!("{expression} must be readable"))
+    }
+
+    #[test]
+    fn only_a_whole_call_lends_its_type_and_averages_of_whole_numbers_are_decimal() {
+        for (expression, expected) in [
+            ("COUNTROWS(A) / COUNTROWS(B)", None),
+            ("COUNTROWS(A)", Some("integer")),
+            ("COUNTROWS(FILTER(A, A[x)] = \")\"))", Some("integer")),
+            ("MAX(Sales[Qty])", Some("integer")),
+            ("AVERAGE(Sales[Qty])", Some("decimal")),
+            ("CALCULATE(AVERAGEX(Sales, Sales[Qty]))", Some("decimal")),
+            ("AVERAGE(Sales[Day])", Some("date")),
+        ] {
+            assert_eq!(inferred(expression).as_deref(), expected, "{expression}");
+        }
+    }
+
+    #[test]
+    fn a_doubled_bracket_is_part_of_the_column_name() {
+        assert_eq!(
+            column_reference("Sales[Net]]Gross]"),
+            Some(("Sales".to_owned(), "Net]Gross".to_owned()))
+        );
+        assert_eq!(
+            column_reference(" 'It''s' [Col A] "),
+            Some(("It's".to_owned(), "Col A".to_owned()))
+        );
+        for text in ["Sales[A]B]", "Sales[A]]", "Sales[]]", "Sales[]", "''[A]"] {
+            assert_eq!(column_reference(text), None, "{text}");
+        }
+        assert_eq!(
+            split_dax_arguments("Sales[Net]], (Gross], 1"),
+            ["Sales[Net]], (Gross]", "1"]
+        );
+    }
 }

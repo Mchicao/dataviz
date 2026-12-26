@@ -300,20 +300,6 @@ impl TypedTable {
             .collect::<Vec<_>>();
         RecordBatch::try_new(schema, arrays).map_err(ServiceError::internal)
     }
-
-    pub fn project_aliases(&mut self, aliases: &BTreeMap<String, String>) {
-        let existing: BTreeSet<String> = self.columns.iter().cloned().collect();
-        for (logical, source) in aliases {
-            if existing.contains(logical) {
-                continue;
-            }
-            if let Some(index) = self.column_index(source) {
-                let cloned = self.data[index].clone();
-                self.columns.push(logical.clone());
-                self.data.push(cloned);
-            }
-        }
-    }
 }
 
 pub fn normalized_relation_name(value: &str) -> String {
@@ -453,6 +439,24 @@ const CROSS_JOIN: &str = "cross";
 
 type FederatedTable = (TypedTable, BTreeMap<(String, String), String>);
 
+fn leaf_table(
+    name: &str,
+    frame: &TypedTable,
+    max_rows: Option<usize>,
+) -> Result<FederatedTable, PackagedDataError> {
+    if max_rows.is_some_and(|limit| frame.row_count > limit) {
+        return Err(PackagedDataError::size_limit(
+            "Datasource exceeds the row limit",
+        ));
+    }
+    let references = frame
+        .columns
+        .iter()
+        .map(|column| ((name.to_owned(), column.clone()), column.clone()))
+        .collect();
+    Ok((frame.clone(), references))
+}
+
 fn federate_table_state(
     frames: &BTreeMap<String, TypedTable>,
     federation: Option<&Map<String, Value>>,
@@ -468,19 +472,7 @@ fn federate_table_state(
             .iter()
             .next()
             .ok_or_else(|| PackagedDataError::new("The workbook contains no data tables"))?;
-        if let Some(limit) = max_rows
-            && frame.row_count > limit
-        {
-            return Err(PackagedDataError::size_limit(
-                "Datasource exceeds the row limit",
-            ));
-        }
-        let refs = frame
-            .columns
-            .iter()
-            .map(|col| ((name.clone(), col.clone()), col.clone()))
-            .collect();
-        return Ok((frame.clone(), refs));
+        return leaf_table(name, frame, max_rows);
     };
 
     let kind = spec.get("kind").and_then(Value::as_str).unwrap_or("");
@@ -493,19 +485,7 @@ fn federate_table_state(
         let requested_cf = casefold(requested);
         for (name, frame) in frames {
             if casefold(name.trim_end_matches('$')) == requested_cf {
-                if let Some(limit) = max_rows
-                    && frame.row_count > limit
-                {
-                    return Err(PackagedDataError::size_limit(
-                        "Datasource exceeds the row limit",
-                    ));
-                }
-                let refs = frame
-                    .columns
-                    .iter()
-                    .map(|col| ((requested.to_owned(), col.clone()), col.clone()))
-                    .collect();
-                return Ok((frame.clone(), refs));
+                return leaf_table(requested, frame, max_rows);
             }
         }
         if frames.len() != 1 {
@@ -513,23 +493,11 @@ fn federate_table_state(
                 "Federation table alias is absent from a multi-sheet workbook",
             ));
         }
-        let (_, frame) = frames
-            .iter()
+        let frame = frames
+            .values()
             .next()
             .ok_or_else(|| PackagedDataError::new("The workbook contains no data tables"))?;
-        if let Some(limit) = max_rows
-            && frame.row_count > limit
-        {
-            return Err(PackagedDataError::size_limit(
-                "Datasource exceeds the row limit",
-            ));
-        }
-        let refs = frame
-            .columns
-            .iter()
-            .map(|col| ((requested.to_owned(), col.clone()), col.clone()))
-            .collect();
-        return Ok((frame.clone(), refs));
+        return leaf_table(requested, frame, max_rows);
     }
     if kind != "join" {
         return Err(PackagedDataError::new("Unsupported federation node"));
@@ -595,16 +563,6 @@ fn federate_table_state(
             )));
         }
     };
-
-    let left_col_set: BTreeSet<&str> = left.columns.iter().map(String::as_str).collect();
-    if renamed_right_columns
-        .iter()
-        .any(|col| left_col_set.contains(col.as_str()))
-    {
-        return Err(PackagedDataError::new(
-            "Federation join produced ambiguous output columns",
-        ));
-    }
 
     let too_large = || PackagedDataError::size_limit("Federation join exceeds the row limit");
     let (left_indices, right_indices) = if join == CROSS_JOIN {

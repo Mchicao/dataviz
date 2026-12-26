@@ -116,6 +116,7 @@ priv fn read_archive(entries: Vec<Entry>, is_windows: bool) -> Archive fails { O
     let seen = std.BTreeMap.new<str, ()>()
     let members: Vec<Member> = []
     let workbook: Option<u64> = .None
+    let found_in_root = false
     for entry in entries {
         let name = entry.filename.clone()
         if is_symlink(entry.external_attr) || has_unsafe_part(name) {
@@ -129,7 +130,12 @@ priv fn read_archive(entries: Vec<Entry>, is_windows: bool) -> Archive fails { O
             let key = if is_windows { dv.pycompat.lower(path) } else { path.clone() }
             if seen.contains(key) { fail value_error("Ruta de extracción duplicada dentro del TWBX: $name") }
             seen.insert(move key, ())
-            if dv.pycompat.lower(name).ends_with(".twb") { workbook = .Some(members.len()) }
+            let in_root = parts.len() == 1
+            let is_metadata = parts[0] == "__MACOSX" || parts[parts.len() - 1].starts_with("._")
+            if dv.pycompat.lower(name).ends_with(".twb") && !is_metadata && (in_root || !found_in_root) {
+                workbook = .Some(members.len())
+                found_in_root = in_root
+            }
         }
         members.push(Member { relative_path: move path, is_dir, file_size: entry.file_size, compress_size: entry.compress_size })
     }
@@ -192,51 +198,4 @@ priv fn plan_selective_twb(entries: Vec<Entry>, limits: Limits) -> std.json.Valu
     out.push("twb_file_size", std.json.Value.from_u64(twb.file_size))
     out.push("twb_compress_size", std.json.Value.from_u64(twb.compress_size))
     out.finish()
-}
-
-priv fn select_members(archive: Archive, references: Vec<str>) -> std.BTreeMap<u64, ()> {
-    let exact = std.BTreeMap.new<str, u64>()
-    let folded = std.BTreeMap.new<str, Option<u64>>()
-    for i in 0..archive.members.len() {
-        if archive.members[i].is_dir { continue }
-        let path = archive.members[i].relative_path.clone()
-        let lowered = dv.pycompat.lower(path)
-        folded.insert(lowered.clone(), if folded.contains(lowered) { Option<u64>.None } else { Option<u64>.Some(i) })
-        exact.insert(move path, i)
-    }
-    let out = std.BTreeMap.new<u64, ()>()
-    for reference in references {
-        if has_unsafe_part(reference) { continue }
-        let parts = relative_parts(reference) catch { OracleFail { .. } => Vec.new<str>() }
-        if parts.is_empty() { continue }
-        let path = std.text.join(parts, "/")
-        let found = exact.get_cloned(path)
-        if found.is_none() { found = folded.get_cloned(dv.pycompat.lower(path)) ?? .None }
-        if found is .Some(index) && index != archive.workbook { out.insert(index, ()) }
-    }
-    out
-}
-
-priv fn plan_selective_members(entries: Vec<Entry>, references: Vec<str>, limits: Limits) -> std.json.Value fails { OracleFail } {
-    check_archive(entries.len(), limits.archive_size, limits.max_archive_bytes, limits.max_members)?
-    let archive = read_archive(entries, limits.is_windows)?
-    let twb = archive.members[archive.workbook].clone()
-    let selected = select_members(archive, references)
-    check_file(twb.file_size, limits.max_file_bytes)?
-    check_ratio(total_of(twb.file_size), basis_of(total_of(twb.compress_size), limits.archive_size), limits)?
-    let size = total_of(twb.file_size)
-    let compressed = total_of(twb.compress_size)
-    let plan = std.buf.new<std.json.Value>()
-    for i in 0..archive.members.len() {
-        if !selected.contains(i) { continue }
-        let member = archive.members[i].clone()
-        check_file(member.file_size, limits.max_file_bytes)?
-        check_ratio(total_of(member.file_size), basis_of(total_of(member.compress_size), limits.archive_size), limits)?
-        size = plus(size, member.file_size)
-        compressed = plus(compressed, member.compress_size)
-        plan.push(planned(i, member))
-    }
-    check_total(size, limits.max_total_bytes)?
-    check_ratio(size, basis_of(compressed, limits.archive_size), limits)?
-    plan_answer(twb.relative_path, size, compressed, move plan)
 }

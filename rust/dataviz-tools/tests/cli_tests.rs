@@ -440,6 +440,39 @@ fn gate0_coverage_end_to_end() {
 }
 
 #[test]
+fn gate0_coverage_accepts_apostrophes_and_special_letters() {
+    let dir = tempdir().unwrap();
+    let twb_path = dir.path().join("sample.twb");
+    let zones = r#"<zone name="Year's Straße" type-v2="filter" param="[SalesDS].[none:Straße:nk]" x="0" y="0" w="5" h="5"/>"#;
+    let twb = minimal_twb()
+        .replace(
+            "</worksheets>",
+            r#"<worksheet name="Year's Straße"><table><panes><pane><mark class="Bar"/></pane></panes></table></worksheet></worksheets>"#,
+        )
+        .replace("</zones>", &format!("{zones}</zones>"));
+    write_file(&twb_path, &twb);
+    let migration_dir = dir.path().join("mig_run");
+    write_pbip_project(&migration_dir, "SUM(Sales[Amount])", "card", "Main");
+    let json_out = dir.path().join("gate0.json");
+    let md_out = dir.path().join("gate0.md");
+    let (code, _, err) = invoke(&[
+        "gate0-coverage",
+        "--case",
+        &format!("{}={}", twb_path.display(), migration_dir.display()),
+        "--json-output",
+        json_out.to_str().unwrap(),
+        "--markdown-output",
+        md_out.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "stderr: {err}");
+    let parsed: Value = serde_json::from_str(&fs::read_to_string(&json_out).unwrap()).unwrap();
+    assert_eq!(
+        parsed["cases"][0]["source"]["expectedPageNames"],
+        json!(["Main", "Year's Straße"])
+    );
+}
+
+#[test]
 fn validate_fidelity_assess_and_verify() {
     let dir = tempdir().unwrap();
     let model_path = dir.path().join("model.json");

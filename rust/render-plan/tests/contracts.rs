@@ -722,9 +722,6 @@ fn a_constant_measure_gives_one_row_whatever_the_filters() {
 
 #[test]
 fn facts_are_the_measured_tables_that_no_other_read_table_looks_up() {
-    let names = |list: &[&str]| -> std::collections::BTreeSet<String> {
-        list.iter().map(|name| (*name).to_owned()).collect()
-    };
     let lookups = json!({"A":["D"],"B":["D","E"]});
     let facts = |read: &[&str], groups: &[&str]| {
         dataviz_render_plan::query_facts(&names(read), &names(groups), &lookups)

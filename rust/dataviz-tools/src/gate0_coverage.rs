@@ -76,7 +76,6 @@ fn call_tableau_workbook_ir(xml: &str) -> Outcome<Value> {
             "protocol": dataviz_tableau_parser::PROTOCOL,
             "op": "workbook_ir",
             "xml": xml,
-            "typed": true,
         }),
         dataviz_tableau_parser::run,
     )?;

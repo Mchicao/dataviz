@@ -27,6 +27,9 @@ test "dates follow the locale of the file" {
 test "encodings are read and unknown ones are refused" {
     assert decoded_text([97, 0xe9, 0x80], "windows-1252")? == "a\u{e9}\u{20ac}"
     assert decoded_text([97, 0, 98, 0], "UTF-16LE")? == "ab" && decoded_text([0xff, 0xfe, 97, 0], "UTF-8")? == "a"
+    assert decoded_text([0xfe, 0xff, 0, 97], "UTF-8")? == "a"
+    assert (try decoded_text([97, 0, 98], "UTF-16LE")).is_err() && (try decoded_text([0, 97, 0], "UTF-16BE")).is_err()
+    assert (try decoded_text([0xff, 0xfe, 97, 0, 98], "UTF-8")).is_err() && (try decoded_text([0xfe, 0xff, 0, 97, 0], "UTF-8")).is_err()
     assert (try decoded_text([97, 0xe9], "UTF-8")).is_err() && (try decoded_text([97], "Shift_JIS")).is_err()
 }
 
@@ -38,11 +41,31 @@ priv fn files_source(name: str, spec: str) -> SourceNode fails { dv.json.ParseEr
 
 priv fn file_spec(name: str, columns: str) -> str { "{\"name\":\"$name\",\"file\":\"$name\",\"columns\":$columns,$TAB_TEXT}" }
 
+priv fn found_positions(headers: Vec<str>, names: Vec<str>, has_header: bool) -> str {
+    let columns: Vec<NamedColumn> = []
+    for name in names { columns.push(NamedColumn { name: name.clone(), datatype: "" }) }
+    let .Some(found) = text_positions(headers, columns, has_header) else { return "refused" }
+    std.text.join(["$at" for at in found], ",")
+}
+
+test "each declared column reads its own position" {
+    assert found_positions(["B", "A"], ["A", "B"], true) == "1,0"
+    assert found_positions(["X", "B"], ["A", "B"], true) == "0,1"
+    assert found_positions(["A", "A"], ["A", "A1"], true) == "0,1"
+    assert found_positions(["A", "A"], ["A", "A"], true) == "0,1"
+    assert found_positions(["A", "B"], ["B"], true) == "1"
+    assert found_positions([], ["A", "B"], false) == "0,1"
+    assert found_positions(["B", "C"], ["A", "B"], true) == "refused"
+    assert found_positions(["A", "A", "A1"], ["A", "A1", "A11"], true) == "refused"
+    assert found_positions(["A", "B"], ["C"], true) == "refused"
+}
+
 test "packaged files are united, pivoted, crossed and looked up" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/data")?
         std.sys.Fs.write("/data/one.txt", bytes_of("Id\tQty\n1\t1,000\n2\t5\n"))?
         std.sys.Fs.write("/data/two.txt", bytes_of("Id\tQty\n1\t7\n1\t8\n"))?
+        std.sys.Fs.write("/data/wide.txt", bytes_of("Id\tA\tB\n1\t10\t20\n2\t30\t40\n"))?
         let columns = r#"[["Id","integer"],["Qty","integer"]]"#
         let one = file_spec("one.txt", columns)
         let two = file_spec("two.txt", columns)
@@ -53,9 +76,13 @@ test "packaged files are united, pivoted, crossed and looked up" {
         assert rows.table.data[2] is .Utf8 { values: b } && b[0] == .Some("one.txt") && b[3] == .Some("two.txt")
         let limited = try load_file_relation(united, object_at(united.attributes, "federation") ?? std.json.Value.Null, "/data", 3)
         assert limited is .Err(PackagedDataError { message, .. }) && message.contains("row limit")
-        let pivoted = files_source("P", "{\"kind\":\"files\",\"tables\":[{\"name\":\"p\",\"parts\":[$one],\"pivot\":{\"names\":\"Kind\",\"names_type\":\"string\",\"values\":\"Value\",\"labels\":[\"Q\"],\"fields\":[\"Qty\"]}}],\"root\":{\"kind\":\"table\",\"name\":\"p\"}}")?
+        let wide = file_spec("wide.txt", r#"[["Id","integer"],["A","integer"],["B","integer"]]"#)
+        let pivoted = files_source("P", "{\"kind\":\"files\",\"tables\":[{\"name\":\"p\",\"parts\":[$wide],\"pivot\":{\"names\":\"Kind\",\"names_type\":\"string\",\"values\":\"Value\",\"labels\":[\"first\",\"second\"],\"fields\":[\"A\",\"B\"]}}],\"root\":{\"kind\":\"table\",\"name\":\"p\"}}")?
         let long = load_file_relation(pivoted, object_at(pivoted.attributes, "federation") ?? std.json.Value.Null, "/data", 10)?
-        assert long.table.columns == ["Id", "Kind", "Value"] && long.table.row_count == 2
+        assert long.table.columns == ["Id", "Kind", "Value"] && long.table.row_count == 4
+        assert long.table.data[0] is .Int64 { values: c } && c == [Option<i64>.Some(1), .Some(1), .Some(2), .Some(2)]
+        assert long.table.data[1] is .Utf8 { values: d } && d == [Option<str>.Some("first"), .Some("second"), .Some("first"), .Some("second")]
+        assert long.table.data[2] is .Int64 { values: e } && e == [Option<i64>.Some(10), .Some(20), .Some(30), .Some(40)]
         let tables = "[{\"name\":\"a\",\"parts\":[$one]},{\"name\":\"b\",\"parts\":[$two]}]"
         let crossed = files_source("C", "{\"kind\":\"files\",\"tables\":$tables,\"root\":{\"kind\":\"join\",\"join\":\"cross\",\"left\":{\"kind\":\"table\",\"name\":\"a\"},\"right\":{\"kind\":\"table\",\"name\":\"b\"}}}")?
         assert load_file_relation(crossed, object_at(crossed.attributes, "federation") ?? std.json.Value.Null, "/data", 10)?.table.row_count == 4
@@ -65,7 +92,9 @@ test "packaged files are united, pivoted, crossed and looked up" {
         assert kept.table.row_count == 2 && kept.omitted == ["Id", "Qty"]
         let unique = files_source("K", "{\"kind\":\"files\",\"tables\":$tables,\"root\":{\"kind\":\"table\",\"name\":\"b\"},\"lookups\":[{\"table\":\"a\",\"left\":\"Id\",\"right\":\"Id\"}]}")?
         let joined = load_file_relation(unique, object_at(unique.attributes, "federation") ?? std.json.Value.Null, "/data", 10)?
-        assert joined.table.row_count == 2 && joined.omitted == ["[a].[unmatched rows]"] && joined.table.columns.len() >= 3
+        assert joined.table.row_count == 2 && joined.omitted == ["[a].[unmatched rows]"] && joined.table.columns == ["Id", "Qty", "Id (a)", "Qty (a)"]
+        assert joined.table.data[1] is .Int64 { values: f } && f == [Option<i64>.Some(7), .Some(8)]
+        assert joined.table.data[3] is .Int64 { values: g } && g == [Option<i64>.Some(1000), .Some(1000)]
     }
 }
 

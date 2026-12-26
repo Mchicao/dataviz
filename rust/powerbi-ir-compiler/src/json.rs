@@ -107,9 +107,6 @@ impl Parser<'_> {
                         }
                         _ => return Err("json_bad_escape"),
                     }
-                    if out.len() > self.limits.max_string {
-                        return Err("json_string_budget");
-                    }
                 }
                 _ => return Err("json_control_character"),
             }

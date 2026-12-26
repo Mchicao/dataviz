@@ -298,7 +298,6 @@ fn dependencies(
 fn resolve(
     lookup: &ModelLookup<'_>,
     name: &str,
-    _seen: &BTreeSet<String>,
     sources: &mut BTreeSet<String>,
     budget: &mut CompileBudget,
     depth: usize,
@@ -325,7 +324,6 @@ fn resolve(
 fn resolve_field(
     lookup: &ModelLookup<'_>,
     name: &str,
-    _seen: &BTreeSet<String>,
     sources: &mut BTreeSet<String>,
     budget: &mut CompileBudget,
     depth: usize,
@@ -720,14 +718,7 @@ fn query(
         if !ROLES.contains(&role) {
             continue;
         }
-        let expression = resolve(
-            lookup,
-            s(binding, "field_name"),
-            &BTreeSet::new(),
-            &mut read,
-            budget,
-            0,
-        )?;
+        let expression = resolve(lookup, s(binding, "field_name"), &mut read, budget, 0)?;
         let aggregation = s(binding, "aggregation");
         let expression = binding_expression(lookup, expression, aggregation, budget)?;
         let mut reference = reference(lookup, s(binding, "field_name"));
@@ -791,8 +782,7 @@ fn query(
                     format!("{}.{}", s(target, "entity"), s(target, "name"))
                 };
                 let mut filtered = BTreeSet::new();
-                let mut resolved =
-                    resolve_field(lookup, &name, &BTreeSet::new(), &mut filtered, budget, 0)?;
+                let mut resolved = resolve_field(lookup, &name, &mut filtered, budget, 0)?;
                 if !blended.contains(s(&resolved, "entity")) {
                     sources.append(&mut filtered);
                 }
@@ -818,14 +808,7 @@ fn query(
                 }
                 resolved
             }
-            "measure_ref" => resolve(
-                lookup,
-                s(target, "name"),
-                &BTreeSet::new(),
-                &mut sources,
-                budget,
-                0,
-            )?,
+            "measure_ref" => resolve(lookup, s(target, "name"), &mut sources, budget, 0)?,
             kind => {
                 return Err(format!(
                     "filter {} has unsupported target kind {}",
@@ -877,14 +860,7 @@ fn query(
             if s(c, "operator") == "top_n" {
                 let (count, ranked) = crate::ranking_args(s(c, "scope"), array(c, "values"))
                     .ok_or("unsupported visual ranking filter")?;
-                let column = resolve_field(
-                    lookup,
-                    s(c, "target_field"),
-                    &BTreeSet::new(),
-                    &mut read,
-                    budget,
-                    0,
-                )?;
+                let column = resolve_field(lookup, s(c, "target_field"), &mut read, budget, 0)?;
                 if !projections.values().any(|field| field == &column) {
                     return Err("unresolved visual ranking target".into());
                 }
@@ -895,14 +871,13 @@ fn query(
                             .get(name)
                             .is_some_and(|m| s(m, "entity") == owner) =>
                     {
-                        resolve(lookup, name, &BTreeSet::new(), &mut read, budget, 0)?
+                        resolve(lookup, name, &mut read, budget, 0)?
                     }
                     crate::RankedBy::Measure(..) => {
                         return Err("unresolved visual ranking target".into());
                     }
                     crate::RankedBy::Aggregate(function, field) => {
-                        let field =
-                            resolve_field(lookup, field, &BTreeSet::new(), &mut read, budget, 0)?;
+                        let field = resolve_field(lookup, field, &mut read, budget, 0)?;
                         binding_expression(lookup, field, function, budget)?
                     }
                 };
@@ -932,7 +907,7 @@ fn query(
                 if s(c, "scope") != "visual" || !crate::compares_measures(op, values) {
                     return Err("unsupported visual aggregate filter".into());
                 }
-                let field = resolve_field(lookup, field, &BTreeSet::new(), &mut read, budget, 0)?;
+                let field = resolve_field(lookup, field, &mut read, budget, 0)?;
                 let target = binding_expression(lookup, field, function, budget)?;
                 filters.push(semantic_predicate(op, target, values, lookup.escapes)?);
                 continue;
@@ -951,7 +926,7 @@ fn query(
                 else {
                     return Err("unsupported or unresolved visual measure filter".into());
                 };
-                let target = resolve(lookup, name, &BTreeSet::new(), &mut read, budget, 0)?;
+                let target = resolve(lookup, name, &mut read, budget, 0)?;
                 filters.push(semantic_predicate(op, target, values, lookup.escapes)?);
                 continue;
             }
@@ -959,14 +934,8 @@ fn query(
                 matches!(op, "relative_date" | "is_not_null") || s(c, "target_field").contains('.');
             let resolver = if field_filter { resolve_field } else { resolve };
             let mut filter_sources = BTreeSet::new();
-            let expression = resolver(
-                lookup,
-                s(c, "target_field"),
-                &BTreeSet::new(),
-                &mut filter_sources,
-                budget,
-                0,
-            )?;
+            let expression =
+                resolver(lookup, s(c, "target_field"), &mut filter_sources, budget, 0)?;
             if !blended.contains(s(&expression, "entity")) {
                 if field_filter && filter_scope.excludes_field(s(&expression, "entity")) {
                     continue;
@@ -996,13 +965,13 @@ fn query(
             .as_str()
             .and_then(|name| name.strip_prefix("measure:"))
         {
-            let expression = resolve(lookup, name, &BTreeSet::new(), &mut read, budget, 0)?;
+            let expression = resolve(lookup, name, &mut read, budget, 0)?;
             if s(&expression, "kind") != "measure_ref" {
                 return Err("sort_by_columns target must be a field".into());
             }
             expression
         } else if let Value::String(name) = target {
-            let expression = resolve(lookup, &name, &BTreeSet::new(), &mut read, budget, 0)?;
+            let expression = resolve(lookup, &name, &mut read, budget, 0)?;
             if s(&expression, "kind") != "field_ref" {
                 return Err("sort_by_columns target must be a field".into());
             }
@@ -1272,7 +1241,7 @@ fn intent_kind(intent: &str) -> &str {
         _ => "custom_visual",
     }
 }
-const SHARED_FORMAT_KINDS: &[&str] = &[
+pub const SHARED_FORMAT_KINDS: &[&str] = &[
     "area",
     "bar",
     "column",
